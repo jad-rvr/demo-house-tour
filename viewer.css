@@ -1,0 +1,578 @@
+:root {
+  --bg: #1b1c1e;
+  --panel: rgba(20, 21, 23, 0.72);
+  --card: rgba(28, 29, 31, 0.94);
+  --panel-border: rgba(255, 255, 255, 0.12);
+  --text: #f2f3f5;
+  --muted: #b3b7be;
+  --accent: #1f8a99;
+  --radius: 8px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  touch-action: none;
+  user-select: none;
+}
+
+#stage, #stage canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+}
+
+#stage.dragging canvas { cursor: grabbing; }
+#stage.pointing canvas { cursor: pointer; }
+
+svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+/* --- title and compass, top left ------------------------------------------------------------ */
+
+#title {
+  position: fixed;
+  top: 14px;
+  left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  pointer-events: none;
+  max-width: calc(100vw - 32px);
+  /* Readable over a white wall as well as a dark room. */
+  text-shadow: 0 0 2px rgba(0, 0, 0, 0.9), 0 1px 6px rgba(0, 0, 0, 0.8);
+}
+
+#tour-name { font-weight: 600; font-size: 15px; }
+#tour-subtitle { font-size: 12px; color: var(--text); opacity: 0.85; }
+
+#compass {
+  position: fixed;
+  top: 64px;
+  left: 18px;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  background: rgba(20, 21, 23, 0.35);
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.55), 0 1px 4px rgba(0, 0, 0, 0.35);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+#compass svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+#compass-dial line { stroke: rgba(255, 255, 255, 0.7); stroke-width: 0.9; }
+#compass-dial line.major { stroke: #fff; stroke-width: 1.4; }
+#compass-dial path { fill: #fff; stroke: none; }
+#compass-text { font-size: 12px; font-weight: 600; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8); }
+
+/* --- toolbars ------------------------------------------------------------------------------- */
+
+#toolbar, #toolbar-right {
+  position: fixed;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#toolbar { left: 16px; }
+#toolbar-right { right: 16px; }
+
+#toolbar button, #toolbar-right button {
+  position: relative;
+  appearance: none;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--panel);
+  color: #fff;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: background 0.15s, color 0.15s, transform 0.15s;
+}
+
+#toolbar button svg, #toolbar-right button svg { width: 20px; height: 20px; }
+#toolbar button:hover, #toolbar-right button:hover { background: rgba(50, 52, 56, 0.9); }
+#toolbar button.active, #toolbar-right button.active { background: #fff; color: #1b1c1e; }
+#toolbar-right button:disabled { opacity: 0.4; cursor: default; }
+
+#btn-tour .icon-stop, #btn-tour[aria-pressed="true"] .icon-play { display: none; }
+#btn-tour[aria-pressed="true"] .icon-stop { display: inline; }
+
+/* Keyboard focus shows; a mouse click doesn't. */
+button:focus-visible, a:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+
+/* Tooltips like Matterport's: a small dark label above the button. */
+[data-tip]:hover::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(20, 21, 23, 0.9);
+  color: #fff;
+  font: 12px system-ui, sans-serif;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+#toolbar-right [data-tip]:hover::after { left: auto; right: 0; transform: none; }
+
+/* A tap counts as hover on touch screens, which would leave the label stuck on. */
+@media (hover: none) {
+  [data-tip]:hover::after { content: none; }
+}
+
+#floors { display: flex; gap: 4px; margin-left: 4px; }
+#floors:empty { display: none; }
+
+#floors button {
+  width: auto;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font: 12px system-ui, sans-serif;
+  white-space: nowrap;
+}
+
+/* --- stairs: "Go upstairs" pill above the toolbar, badge over the stair's circle ------------- */
+
+#floor-prompts {
+  position: fixed;
+  left: 50%;
+  bottom: 66px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+}
+
+.floor-prompt {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px 0 10px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font: 600 13px system-ui, sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
+  animation: prompt-in 0.35s ease-out, prompt-nudge 2.4s ease-in-out 0.6s 2;
+  transition: filter 0.15s;
+}
+
+.floor-prompt:hover { filter: brightness(1.12); }
+.floor-prompt svg { width: 20px; height: 20px; stroke-width: 2.2; }
+.floor-prompt small { font-weight: 400; font-size: 12px; opacity: 0.85; }
+
+/* Sits on top of the stair's circle on the floor. */
+.floor-badge {
+  position: absolute;
+  left: -16px;
+  top: -44px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  cursor: pointer;
+  transition: scale 0.15s ease-out;
+}
+
+.floor-badge:hover { scale: 1.15; }
+.floor-badge svg { width: 18px; height: 18px; stroke-width: 2.4; }
+.floor-badge.hidden { display: none; }
+
+@keyframes prompt-in { from { opacity: 0; translate: 0 8px; } }
+@keyframes prompt-nudge { 0%, 70%, 100% { translate: 0 0; } 80% { translate: 0 -4px; } 90% { translate: 0 0; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .floor-prompt { animation: none; }
+}
+
+/* --- choose style, top right ---------------------------------------------------------------- */
+
+#style-picker {
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 6px 0 14px;
+  border-radius: 999px;
+  background: var(--panel);
+  color: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.style-label { display: flex; flex-direction: column; line-height: 1.2; }
+#style-picker .style-label { min-width: 0; }
+.style-label small { font-size: 11px; color: var(--muted); }
+#style-name { font: 600 13px system-ui, sans-serif; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#style-swatches { display: flex; gap: 2px; flex-shrink: 0; }
+
+#style-swatches button {
+  appearance: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  cursor: pointer;
+}
+
+#style-swatches button:hover { background: rgba(255, 255, 255, 0.1); }
+
+#style-swatches .swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+}
+
+#style-swatches button[aria-checked="true"] .swatch { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent); }
+
+#style-swatches button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+#style-preview {
+  appearance: none;
+  position: fixed;
+  top: 66px;
+  right: 16px;
+  width: 232px;
+  max-width: calc(100vw - 16px);
+  padding: 0;
+  border: 0;
+  text-align: left;
+  overflow: visible;
+  border-radius: 14px;
+  background: var(--panel);
+  color: #fff;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  transition: box-shadow 160ms ease-out;
+  cursor: pointer;
+}
+#style-preview:hover, #style-preview:focus-visible { box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55); }
+/* Fill the gap below the picker so slow pointer movement keeps the card open. */
+#style-preview::before { content: ''; position: absolute; bottom: 100%; left: 0; right: 0; height: 8px; }
+#style-preview:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#style-preview .pic {
+  display: block;
+  height: 130px;
+  border-radius: 14px 14px 0 0;
+  background-color: rgba(255, 255, 255, 0.06);
+  background-repeat: repeat-x;
+  background-size: 300% auto;
+  transition: background-size 160ms ease-out, filter 160ms ease-out;
+}
+#style-preview:hover .pic, #style-preview:focus-visible .pic { background-size: 306% auto; filter: brightness(1.04); }
+#style-preview .caption { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 8px 12px; overflow: hidden; border-radius: 0 0 14px 14px; font: 12px system-ui, sans-serif; }
+#style-preview .caption span { color: var(--muted); font-size: 11px; }
+
+@media (prefers-reduced-motion: reduce) {
+  #style-preview .pic { transition: filter 160ms ease-out; }
+  #style-preview:hover .pic, #style-preview:focus-visible .pic { background-size: 300% auto; }
+}
+
+/* The loading pill moves under the style picker. */
+.has-styles #loading { top: 68px; }
+
+/* --- tags and room labels ------------------------------------------------------------------- */
+
+#overlay { position: fixed; inset: 0; pointer-events: none; }
+#stems { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+#stems line { stroke: rgba(255, 255, 255, 0.85); stroke-width: 1.2; filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.6)); }
+
+/* The anchor moves every frame (no transition); the disc inside only animates its hover scale. */
+.tag-anchor { position: absolute; left: 0; top: 0; width: 0; height: 0; }
+.tag-anchor.hidden { display: none; }
+
+.tag {
+  position: absolute;
+  left: -12px;
+  top: -12px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 2.5px solid #fff;
+  border-radius: 50%;
+  background: var(--tag-color, var(--accent));
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  cursor: pointer;
+  transition: transform 0.15s ease-out, opacity 0.2s;
+}
+
+.tag::before {
+  content: "";
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.tag:hover, .tag.open { transform: scale(1.2); }
+
+.tag-tip {
+  position: absolute;
+  left: 20px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(20, 21, 23, 0.88);
+  color: #fff;
+  font: 12px system-ui, sans-serif;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+
+.tag:hover .tag-tip { opacity: 1; }
+.tag.open .tag-tip { opacity: 0; }
+
+.room-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -50%);
+  color: #fff;
+  font: 500 12px system-ui, sans-serif;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+  white-space: nowrap;
+  opacity: 0.9;
+  transition: opacity 0.2s;
+}
+
+.room-label.hidden { opacity: 0; }
+.room-label.hot:not(.hidden) { opacity: 1; font-weight: 700; }
+
+.measure-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(20, 21, 23, 0.88);
+  color: #fff;
+  font: 600 13px system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+
+.measure-label.hidden { display: none; }
+
+#tag-card {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 120px);
+  overflow: auto;
+  padding: 0 0 16px;
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+  user-select: text;
+}
+
+#tag-card header {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 8px 8px 0;
+}
+
+#tag-card header a, #tag-card header button {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+#tag-card header a:hover, #tag-card header button:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+#tag-card header svg { width: 18px; height: 18px; }
+
+#tag-card-media:empty { display: none; }
+#tag-card-media { margin: 6px 16px 0; border-radius: 4px; overflow: hidden; background: #000; }
+#tag-card-media img, #tag-card-media video, #tag-card-media iframe { display: block; width: 100%; border: 0; }
+#tag-card-media iframe { aspect-ratio: 16 / 9; height: auto; }
+
+#tag-card h2 { margin: 14px 16px 6px; font-size: 16px; font-weight: 700; line-height: 1.3; }
+
+#tag-card p {
+  margin: 0 16px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #dcdee2;
+  white-space: pre-line;
+}
+
+#tag-card p.clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+#tag-card-more {
+  margin: 10px 16px 0;
+  padding: 0 0 2px;
+  border: 0;
+  border-bottom: 1.5px solid currentColor;
+  background: none;
+  color: #fff;
+  font: 600 13px system-ui, sans-serif;
+  cursor: pointer;
+}
+
+/* --- loading, messages, 2D fallback ---------------------------------------------------------- */
+
+#loading {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--panel);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+#hint, #toast {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 9px 16px;
+  border-radius: 999px;
+  background: var(--card);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  color: var(--text);
+  font-size: 13px;
+  text-align: center;
+}
+
+#hint { top: 62%; pointer-events: none; animation: prompt-in 0.35s ease-out; }
+/* Above the stair prompts. A link shown for copying by hand can be selected. */
+#toast { bottom: calc(118px + env(safe-area-inset-bottom)); user-select: text; overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: reduce) {
+  #hint { animation: none; }
+}
+
+#message {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  text-align: center;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+#minimap {
+  position: fixed;
+  right: 16px;
+  bottom: 64px;
+  width: 200px;
+  height: 200px;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+}
+
+#minimap canvas, #plan-canvas { width: 100%; height: 100%; display: block; cursor: pointer; }
+
+#plan-overlay {
+  position: fixed;
+  inset: 0;
+  padding: 80px 24px 88px;
+  background: var(--bg);
+}
+
+[hidden] { display: none !important; }
+
+/* Phones with a notch or a home bar: the controls stay inside the safe area (index.html sets viewport-fit=cover). */
+#title { top: calc(14px + env(safe-area-inset-top)); left: calc(16px + env(safe-area-inset-left)); }
+#compass { top: calc(64px + env(safe-area-inset-top)); left: calc(18px + env(safe-area-inset-left)); }
+#style-picker { top: calc(14px + env(safe-area-inset-top)); right: calc(16px + env(safe-area-inset-right)); }
+#style-preview { top: calc(66px + env(safe-area-inset-top)); }
+#toolbar { bottom: calc(14px + env(safe-area-inset-bottom)); left: calc(16px + env(safe-area-inset-left)); }
+#toolbar-right { bottom: calc(14px + env(safe-area-inset-bottom)); right: calc(16px + env(safe-area-inset-right)); }
+#floor-prompts { bottom: calc(66px + env(safe-area-inset-bottom)); }
+
+@media (max-width: 640px) {
+  #compass { width: 64px; height: 64px; top: calc(58px + env(safe-area-inset-top)); }
+  #compass-text { font-size: 10px; }
+  #tag-card { width: calc(100vw - 32px); }
+  .has-styles #title { max-width: calc(100vw - 32px); }
+  .has-styles #tour-name, .has-styles #tour-subtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #style-picker { top: calc(58px + env(safe-area-inset-top)); max-width: calc(100vw - 112px); }
+  #style-name { max-width: 100%; }
+  #style-preview, .has-styles #loading { top: calc(132px + env(safe-area-inset-top)); }
+  #style-preview::before { height: 30px; }
+  /* Three views on the left and four tools on the right fill a phone's width, so the floor buttons sit above. */
+  #toolbar, #toolbar-right { gap: 6px; }
+  #toolbar > button, #toolbar-right > button { width: 36px; height: 36px; }
+  #floors { position: fixed; margin-left: 0; left: calc(16px + env(safe-area-inset-left)); bottom: calc(60px + env(safe-area-inset-bottom)); }
+  #floor-prompts { bottom: calc(102px + env(safe-area-inset-bottom)); }
+  #toast { bottom: calc(154px + env(safe-area-inset-bottom)); }
+}

@@ -1,0 +1,505 @@
+{
+  "version": 2,
+  "name": "Demo House",
+  "projection": "equirectangular",
+  "width": 8192,
+  "height": 4096,
+  "coordinateSystem": "Unreal: X forward, Y right, Z up, centimeters. heading is degrees around Z; 0 means the image center faces +X. Plan images have +Y to the right and +X up.",
+  "depth": {
+    "width": 2048,
+    "height": 1024,
+    "encoding": "rgb24-mm",
+    "description": "Distance from the lens along each ray in millimeters: R * 65536 + G * 256 + B. 0 means no surface."
+  },
+  "mesh": {
+    "file": "assets/scene.dbdf58fd33.glb",
+    "triangles": 998137,
+    "description": "Static geometry around the tour, positions only, glTF space (meters, Y up): Unreal (x, y, z) cm -> (y, z, -x) / 100."
+  },
+  "floors": [
+    {
+      "index": 0,
+      "name": "Floor 1",
+      "z": -6.105939974077046e-05,
+      "plan": {
+        "image": "assets/floor_0.e0c86539cd.avif",
+        "minX": -650,
+        "maxX": 930,
+        "minY": -1180.0953987967475,
+        "maxY": 1000
+      }
+    },
+    {
+      "index": 1,
+      "name": "Floor 2",
+      "z": 327.50006103515625,
+      "plan": {
+        "image": "assets/floor_1.38f106755e.avif",
+        "minX": -920,
+        "maxX": 950,
+        "minY": -1060,
+        "maxY": 610
+      }
+    }
+  ],
+  "points": [
+    {
+      "id": "Bathroom3_1",
+      "image": "assets/Bathroom3_1.eba113fd8b.avif",
+      "preview": "assets/Bathroom3_1_preview.f2ab75657e.avif",
+      "medium": "assets/Bathroom3_1_4k.f0241535fa.avif",
+      "depth": "assets/Bathroom3_1_depth.d33c4bd804.webp",
+      "position": {
+        "x": 430,
+        "y": 310,
+        "z": 159.99993314116588
+      },
+      "floorZ": -6.685883272439241e-05,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -7.5,
+      "room": "Bathroom 3",
+      "neighbors": []
+    },
+    {
+      "id": "Bedroom4",
+      "image": "assets/Bedroom4.19f32ac012.avif",
+      "preview": "assets/Bedroom4_preview.010a7ea382.avif",
+      "medium": "assets/Bedroom4_4k.6ef3dc0ee4.avif",
+      "depth": "assets/Bedroom4_depth.af66a430ed.webp",
+      "position": {
+        "x": 430,
+        "y": 500,
+        "z": 159.99993131120226
+      },
+      "floorZ": -6.868879427202046e-05,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -7.210000038146973,
+      "room": "Bedroom 4",
+      "neighbors": []
+    },
+    {
+      "id": "Bathroom3_3",
+      "image": "assets/Bathroom3_3.a1b188a0fc.avif",
+      "preview": "assets/Bathroom3_3_preview.b4a102e1af.avif",
+      "medium": "assets/Bathroom3_3_4k.3a01538f85.avif",
+      "depth": "assets/Bathroom3_3_depth.7d04b92609.webp",
+      "position": {
+        "x": 124.737607401688,
+        "y": 290.2571672826057,
+        "z": 159.99996945817492
+      },
+      "floorZ": -3.0541825253749266e-05,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -7.139999866485596,
+      "room": "Bathroom 3",
+      "neighbors": []
+    },
+    {
+      "id": "Bathroom3_4",
+      "image": "assets/Bathroom3_4.e7635ba091.avif",
+      "preview": "assets/Bathroom3_4_preview.2e240288bb.avif",
+      "medium": "assets/Bathroom3_4_4k.01bf510e44.avif",
+      "depth": "assets/Bathroom3_4_depth.6451af8a54.webp",
+      "position": {
+        "x": 123.06179113502725,
+        "y": 88.80333469696149,
+        "z": 159.99993479976555
+      },
+      "floorZ": -6.520023453049362e-05,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -7.21999979019165,
+      "room": "Bathroom 3",
+      "neighbors": []
+    },
+    {
+      "id": "Bathroom3_2",
+      "image": "assets/Bathroom3_2.3485f6d703.avif",
+      "preview": "assets/Bathroom3_2_preview.edcd9781e6.avif",
+      "medium": "assets/Bathroom3_2_4k.0b040f98e8.avif",
+      "depth": "assets/Bathroom3_2_depth.f40d979ddb.webp",
+      "position": {
+        "x": 310,
+        "y": 140,
+        "z": 159.9999389405968
+      },
+      "floorZ": -6.105939974077046e-05,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -7.25,
+      "room": "Bathroom 3",
+      "neighbors": []
+    },
+    {
+      "id": "Bathroom3_5",
+      "image": "assets/Bathroom3_5.3965ebf34e.avif",
+      "preview": "assets/Bathroom3_5_preview.91eabcb0ca.avif",
+      "medium": "assets/Bathroom3_5_4k.064efc4d73.avif",
+      "depth": "assets/Bathroom3_5_depth.3f5eba41e2.webp",
+      "position": {
+        "x": 130,
+        "y": -140,
+        "z": 159.99992671253597
+      },
+      "floorZ": -7.32874614186585e-05,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -6.96999979019165,
+      "room": "Bathroom 3",
+      "neighbors": []
+    },
+    {
+      "id": "Kitchen_2",
+      "image": "assets/Kitchen_2.29f55aba7e.avif",
+      "preview": "assets/Kitchen_2_preview.7e79b55b0b.avif",
+      "medium": "assets/Kitchen_2_4k.f1a84209b7.avif",
+      "depth": "assets/Kitchen_2_depth.91db67191b.webp",
+      "position": {
+        "x": 150,
+        "y": -350,
+        "z": 159.99999997575304
+      },
+      "floorZ": -2.4246961771723363e-08,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -6.649999618530273,
+      "room": "Kitchen",
+      "neighbors": []
+    },
+    {
+      "id": "Kitchen_3",
+      "image": "assets/Kitchen_3.33a2ecb90c.avif",
+      "preview": "assets/Kitchen_3_preview.0d862af19a.avif",
+      "medium": "assets/Kitchen_3_4k.b4806578d3.avif",
+      "depth": "assets/Kitchen_3_depth.761df71f49.webp",
+      "position": {
+        "x": 360,
+        "y": -330,
+        "z": 159.99999997575304
+      },
+      "floorZ": -2.4246961771723363e-08,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -6.349999904632568,
+      "room": "Kitchen",
+      "neighbors": []
+    },
+    {
+      "id": "Loft_3",
+      "image": "assets/Loft_3.28915461b0.avif",
+      "preview": "assets/Loft_3_preview.f73b443d50.avif",
+      "medium": "assets/Loft_3_4k.ad9f47e7e8.avif",
+      "depth": "assets/Loft_3_depth.1e7db9d4b3.webp",
+      "position": {
+        "x": 450,
+        "y": -140,
+        "z": 410.4407575772255
+      },
+      "floorZ": 250.4407501220703,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -7.690000057220459,
+      "room": "Loft",
+      "neighbors": []
+    },
+    {
+      "id": "Loft_2",
+      "image": "assets/Loft_2.31c4c30e66.avif",
+      "preview": "assets/Loft_2_preview.e1fedde0b6.avif",
+      "medium": "assets/Loft_2_4k.4627c5aac3.avif",
+      "depth": "assets/Loft_2_depth.aa3b0cceda.webp",
+      "position": {
+        "x": 250,
+        "y": -150,
+        "z": 487.5000613112023
+      },
+      "floorZ": 455.1774597167969,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -7.429999828338623,
+      "room": "Loft",
+      "neighbors": []
+    },
+    {
+      "id": "Loft_1",
+      "image": "assets/Loft_1.146689c6e6.avif",
+      "preview": "assets/Loft_1_preview.a012c0ef7c.avif",
+      "medium": "assets/Loft_1_4k.99a5936cb9.avif",
+      "depth": "assets/Loft_1_depth.74793ac161.webp",
+      "position": {
+        "x": 110,
+        "y": -150,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -7.019999980926514,
+      "room": "Loft",
+      "neighbors": []
+    },
+    {
+      "id": "Bathroom2_1",
+      "image": "assets/Bathroom2_1.f35def00c2.avif",
+      "preview": "assets/Bathroom2_1_preview.58de67b61e.avif",
+      "medium": "assets/Bathroom2_1_4k.0e06276487.avif",
+      "depth": "assets/Bathroom2_1_depth.d758001d0c.webp",
+      "position": {
+        "x": 0,
+        "y": -150,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -7.099999904632568,
+      "room": "Bathroom 2",
+      "neighbors": []
+    },
+    {
+      "id": "Bedroom3_1",
+      "image": "assets/Bedroom3_1.3a824d19dd.avif",
+      "preview": "assets/Bedroom3_1_preview.f445455eff.avif",
+      "medium": "assets/Bedroom3_1_4k.23a9b933fe.avif",
+      "depth": "assets/Bedroom3_1_depth.33bd1beb67.webp",
+      "position": {
+        "x": -170,
+        "y": -150,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -7.279999732971191,
+      "room": "Bedroom 3",
+      "neighbors": []
+    },
+    {
+      "id": "Bedroom3_2",
+      "image": "assets/Bedroom3_2.007c289ef0.avif",
+      "preview": "assets/Bedroom3_2_preview.2dfa562e7b.avif",
+      "medium": "assets/Bedroom3_2_4k.d0c98c5728.avif",
+      "depth": "assets/Bedroom3_2_depth.49548687c5.webp",
+      "position": {
+        "x": -320,
+        "y": -150,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -7.730000019073486,
+      "room": "Bedroom 3",
+      "neighbors": []
+    },
+    {
+      "id": "Bedroom2",
+      "image": "assets/Bedroom2.3396cb75b8.avif",
+      "preview": "assets/Bedroom2_preview.b7403ff0c2.avif",
+      "medium": "assets/Bedroom2_4k.05b726b89b.avif",
+      "depth": "assets/Bedroom2_depth.4a7fd8f91a.webp",
+      "position": {
+        "x": -240,
+        "y": 70,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -7.549999713897705,
+      "room": "Bedroom 2",
+      "neighbors": []
+    },
+    {
+      "id": "Bathroom2_2",
+      "image": "assets/Bathroom2_2.7f6094c1c4.avif",
+      "preview": "assets/Bathroom2_2_preview.ca0ac0c8d7.avif",
+      "medium": "assets/Bathroom2_2_4k.c6adb52580.avif",
+      "depth": "assets/Bathroom2_2_depth.0bf88819ef.webp",
+      "position": {
+        "x": 0,
+        "y": 110,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -6.519999980926514,
+      "room": "Bathroom 2",
+      "neighbors": []
+    },
+    {
+      "id": "PrimarySuite",
+      "image": "assets/PrimarySuite.c8b22ef336.avif",
+      "preview": "assets/PrimarySuite_preview.a980bc7d9e.avif",
+      "medium": "assets/PrimarySuite_4k.b70ffd3524.avif",
+      "depth": "assets/PrimarySuite_depth.6a47c18f06.webp",
+      "position": {
+        "x": 0,
+        "y": -370,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -6.900000095367432,
+      "room": "Primary Suite",
+      "neighbors": []
+    },
+    {
+      "id": "PrimaryBath_1",
+      "image": "assets/PrimaryBath_1.954cb1ecf8.avif",
+      "preview": "assets/PrimaryBath_1_preview.63b31d4bc3.avif",
+      "medium": "assets/PrimaryBath_1_4k.70fddce920.avif",
+      "depth": "assets/PrimaryBath_1_depth.fdb8767ed7.webp",
+      "position": {
+        "x": 110,
+        "y": -560,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -6.96999979019165,
+      "room": "Primary Bath",
+      "neighbors": []
+    },
+    {
+      "id": "PrimaryBath_2",
+      "image": "assets/PrimaryBath_2.801de61309.avif",
+      "preview": "assets/PrimaryBath_2_preview.1f3209f064.avif",
+      "medium": "assets/PrimaryBath_2_4k.2ec1bdc5cc.avif",
+      "depth": "assets/PrimaryBath_2_depth.a86b60df12.webp",
+      "position": {
+        "x": -180,
+        "y": -560,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -6.809999942779541,
+      "room": "Primary Bath",
+      "neighbors": []
+    },
+    {
+      "id": "Bedroom3_3",
+      "image": "assets/Bedroom3_3.66bc7b2f56.avif",
+      "preview": "assets/Bedroom3_3_preview.1a675bddd0.avif",
+      "medium": "assets/Bedroom3_3_4k.247afe6777.avif",
+      "depth": "assets/Bedroom3_3_depth.604dad0a29.webp",
+      "position": {
+        "x": -420,
+        "y": -560,
+        "z": 487.5000613112023
+      },
+      "floorZ": 327.50006103515625,
+      "heading": 0,
+      "floor": 1,
+      "exposureBias": -7.230000019073486,
+      "room": "Bedroom 3",
+      "neighbors": []
+    },
+    {
+      "id": "GreatRoom_2",
+      "image": "assets/GreatRoom_2.1ce3ff940d.avif",
+      "preview": "assets/GreatRoom_2_preview.351adc0267.avif",
+      "medium": "assets/GreatRoom_2_4k.e9619dccec.avif",
+      "depth": "assets/GreatRoom_2_depth.60f70f9403.webp",
+      "position": {
+        "x": -150,
+        "y": -480,
+        "z": 159.99993131120226
+      },
+      "floorZ": -6.868879427202046e-05,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -6.989999771118164,
+      "room": "Great Room",
+      "neighbors": []
+    },
+    {
+      "id": "GreatRoom_1",
+      "image": "assets/GreatRoom_1.e35b71b4c4.avif",
+      "preview": "assets/GreatRoom_1_preview.b70e382a3a.avif",
+      "medium": "assets/GreatRoom_1_4k.3301639b1d.avif",
+      "depth": "assets/GreatRoom_1_depth.29f9ce70f2.webp",
+      "position": {
+        "x": -58.567080207159634,
+        "y": -680.0953987967475,
+        "z": 159.99999997575304
+      },
+      "floorZ": -2.4246961771723363e-08,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -7.089999675750732,
+      "room": "Great Room",
+      "neighbors": []
+    },
+    {
+      "id": "Kitchen_1",
+      "image": "assets/Kitchen_1.5ac2e85aed.avif",
+      "preview": "assets/Kitchen_1_preview.589ffa1b96.avif",
+      "medium": "assets/Kitchen_1_4k.800ef166cf.avif",
+      "depth": "assets/Kitchen_1_depth.0eb41e8d9e.webp",
+      "position": {
+        "x": 170,
+        "y": -670,
+        "z": 159.99999997575304
+      },
+      "floorZ": -2.4246961771723363e-08,
+      "heading": 0,
+      "floor": 0,
+      "exposureBias": -7.460000038146973,
+      "room": "Kitchen",
+      "neighbors": []
+    }
+  ],
+  "northHeading": 0,
+  "tags": [],
+  "stairs": [
+    {
+      "id": "0",
+      "ends": [
+        {
+          "position": {
+            "x": 252.94451987992434,
+            "y": -146.85272153325607,
+            "z": 420.44382127649715
+          },
+          "floorZ": 327.50006103515625,
+          "point": "Loft_2",
+          "floor": 1
+        },
+        {
+          "position": {
+            "x": 459.2199103762309,
+            "y": 265.0441517303444,
+            "z": 117.05229516088863
+          },
+          "floorZ": -6.876113184262067e-05,
+          "point": "Bathroom3_1",
+          "floor": 0
+        }
+      ]
+    }
+  ],
+  "subtitle": "ResVR",
+  "start": {
+    "point": "Bathroom3_3",
+    "position": {
+      "x": 124.7,
+      "y": 290.3,
+      "z": 160.0
+    },
+    "heading": -90
+  },
+  "web": {
+    "format": "avif",
+    "quality": 70,
+    "mesh": "meshopt"
+  }
+}
