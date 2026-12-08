@@ -1,0 +1,28 @@
+{
+  "version": 2,
+  "name": "8K Speed A/B Test",
+  "subtitle": "Switch styles (bottom-left or 1/2/3) to compare V0 vs V2 vs V3",
+  "start": {
+    "point": "GreatRoom_2"
+  },
+  "styles": [
+    {
+      "id": "v0",
+      "name": "V0: Baseline (180s)",
+      "path": "v0/",
+      "color": "#64748b"
+    },
+    {
+      "id": "v2",
+      "name": "V2: 1-View Warmup 18 (114s)",
+      "path": "v2/",
+      "color": "#10b981"
+    },
+    {
+      "id": "v3",
+      "name": "V3: Warmup 18 + Settle 12 (77s)",
+      "path": "v3/",
+      "color": "#3b82f6"
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Pano Tour</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="viewer.css">
+  <!-- "integrity" pins each CDN module to its SHA-384 (Tools/check_viewer_sri.py). Update both when a version changes. -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three@0.170.0/build/three.module.js",
+        "three/addons/": "./vendor/three@0.170.0/examples/jsm/",
+        "three-mesh-bvh": "./vendor/three-mesh-bvh@0.8.3/build/index.module.js"
+      },
+      "integrity": {
+        "./vendor/three@0.170.0/build/three.module.js": "sha384-GY5FqjttLCFRt/McQbyaVdCk2O1IQtOeX8Py6NfD89BIAsIyJFRl4UgSXrk2vXAk",
+        "./vendor/three@0.170.0/examples/jsm/controls/OrbitControls.js": "sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP",
+        "./vendor/three@0.170.0/examples/jsm/loaders/GLTFLoader.js": "sha384-Lq1Wl94so5JCKGDvezrdVMJhdeKQkwb8iwRo59QrPPd61CnrCJZLxYmFlQ8ZuOKR",
+        "./vendor/three@0.170.0/examples/jsm/libs/meshopt_decoder.module.js": "sha384-zhZjnxc+3j2IeX2itXt+5CnnC0YleVRvu5EOaj733tRp38E9hBPnZjweEWX2kN7y",
+        "./vendor/three-mesh-bvh@0.8.3/build/index.module.js": "sha384-SpzsGB/nZj2q7SOYC+5ECLZFb5iu+tLXovmDE1kCxkd/p6CQ+nRHSPqt3ryugt7t",
+        "./vendor/three@0.170.0/examples/jsm/utils/BufferGeometryUtils.js": "sha384-wOjwauvHlJO7K6APr7FmMGH2nupQa3Ndzas9bJZhsAMOK055efJud8ns4aYmASKv"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="stage"></div>
+
+  <!-- Tags, room labels and their stems, positioned over the 3D view every frame. -->
+  <div id="overlay">
+    <svg id="stems"></svg>
+  </div>
+
+  <article id="tag-card" hidden>
+    <header>
+      <a id="tag-card-link" target="_blank" rel="noopener noreferrer" hidden title="Open link">
+        <svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
+      </a>
+      <button id="tag-card-close" title="Close (Esc)">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+    <div id="tag-card-media"></div>
+    <h2 id="tag-card-title"></h2>
+    <p id="tag-card-text"></p>
+    <button id="tag-card-more" hidden>View more</button>
+  </article>
+
+  <header id="title">
+    <span id="tour-name">Loading tour…</span>
+    <span id="tour-subtitle" hidden></span>
+  </header>
+
+  <div id="compass" aria-hidden="true">
+    <svg viewBox="-50 -50 100 100"><g id="compass-dial"></g></svg>
+    <span id="compass-text">0° N</span>
+  </div>
+
+  <!-- "Go upstairs" prompts while standing at a stair (a link to another floor). -->
+  <div id="floor-prompts" hidden></div>
+
+  <!-- Choose style: only for a tour captured in several styles (tour.json "styles"). One swatch per style. -->
+  <div id="style-picker" hidden>
+    <span class="style-label"><small>Style</small><span id="style-name"></span></span>
+    <div id="style-swatches" role="radiogroup" aria-label="Styles"></div>
+  </div>
+  <!-- Hovering a swatch: where you stand, in that style. -->
+  <button id="style-preview" type="button" hidden>
+    <span class="pic"></span>
+    <span class="caption"><strong id="style-preview-name"></strong><span id="style-preview-hint"></span></span>
+  </button>
+
+  <div id="loading" hidden><span class="spinner"></span><span id="loading-text">Loading</span></div>
+
+  <!-- 2D fallback for tours exported without a scene mesh. -->
+  <div id="plan-overlay" hidden>
+    <canvas id="plan-canvas"></canvas>
+  </div>
+  <aside id="minimap" hidden>
+    <canvas id="minimap-canvas"></canvas>
+  </aside>
+
+  <nav id="toolbar" aria-label="Views">
+    <button id="btn-dollhouse" data-tip="Dollhouse" aria-label="Dollhouse" hidden>
+      <svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+    </button>
+    <button id="btn-plan" data-tip="Floor plan" aria-label="Floor plan">
+      <svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><path d="M4 12h6v8M14 4v7h6"/></svg>
+    </button>
+    <button id="btn-pano" class="active" data-tip="Inside view" aria-label="Inside view">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="4.5" r="2"/><path d="M12 8v6m0 0l-3 6m3-6l3 6M8 11h8"/></svg>
+    </button>
+    <span id="floors"></span>
+  </nav>
+
+  <nav id="toolbar-right" aria-label="Tools">
+    <button id="btn-tour" data-tip="Guided tour" aria-label="Guided tour" aria-pressed="false">
+      <svg viewBox="0 0 24 24"><path class="icon-play" d="M8 5.5v13l10.5-6.5z"/><path class="icon-stop" d="M8 6v12M16 6v12"/></svg>
+    </button>
+    <button id="btn-measure" data-tip="Measure" aria-label="Measure" aria-pressed="false">
+      <svg viewBox="0 0 24 24"><path d="M3.5 16.5l13-13 4 4-13 13z"/><path d="M7.5 12.5l2 2M10.5 9.5l2 2M13.5 6.5l2 2"/></svg>
+    </button>
+    <button id="btn-share" data-tip="Copy link to this view" aria-label="Copy link to this view">
+      <svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
+    </button>
+    <button id="btn-fullscreen" data-tip="Fullscreen" aria-label="Fullscreen">
+      <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+    </button>
+  </nav>
+
+  <!-- First visit only: how to look around and move. -->
+  <div id="hint" hidden></div>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+
+  <div id="message" hidden></div>
+
+  <script type="module" src="viewer.js"></script>
+</body>
+</html>
