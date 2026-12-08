@@ -15,11 +15,16 @@
 html, body {
   margin: 0;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--bg);
   color: var(--text);
   touch-action: none;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 #stage, #stage canvas {
@@ -28,6 +33,7 @@ html, body {
   width: 100%;
   height: 100%;
   display: block;
+  touch-action: none;
   cursor: grab;
 }
 
@@ -403,13 +409,17 @@ button:focus-visible, a:focus-visible { outline: 2px solid #fff; outline-offset:
   width: 340px;
   max-width: calc(100vw - 32px);
   max-height: calc(100vh - 120px);
+  max-height: calc(100dvh - 120px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   overflow: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
   padding: 0 0 16px;
   border-radius: var(--radius);
   background: var(--card);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
   color: var(--text);
   user-select: text;
+  -webkit-user-select: text;
 }
 
 #tag-card header {
@@ -554,10 +564,20 @@ button:focus-visible, a:focus-visible { outline: 2px solid #fff; outline-offset:
 #title { top: calc(14px + env(safe-area-inset-top)); left: calc(16px + env(safe-area-inset-left)); }
 #compass { top: calc(64px + env(safe-area-inset-top)); left: calc(18px + env(safe-area-inset-left)); }
 #style-picker { top: calc(14px + env(safe-area-inset-top)); right: calc(16px + env(safe-area-inset-right)); }
-#style-preview { top: calc(66px + env(safe-area-inset-top)); }
+#style-preview { top: calc(66px + env(safe-area-inset-top)); right: calc(16px + env(safe-area-inset-right)); }
+#loading { top: calc(16px + env(safe-area-inset-top)); right: calc(16px + env(safe-area-inset-right)); }
+.has-styles #loading { top: calc(68px + env(safe-area-inset-top)); }
+#minimap { right: calc(16px + env(safe-area-inset-right)); bottom: calc(64px + env(safe-area-inset-bottom)); }
 #toolbar { bottom: calc(14px + env(safe-area-inset-bottom)); left: calc(16px + env(safe-area-inset-left)); }
 #toolbar-right { bottom: calc(14px + env(safe-area-inset-bottom)); right: calc(16px + env(safe-area-inset-right)); }
 #floor-prompts { bottom: calc(66px + env(safe-area-inset-bottom)); }
+
+/* Generous invisible tap targets for small controls on touch screens without changing desktop visual size. */
+@media (pointer: coarse) {
+  .tag::after { content: ""; position: absolute; inset: -10px; border-radius: 50%; }
+  #tag-card header a, #tag-card header button { width: 38px; height: 38px; }
+  #floors button { height: 34px; padding: 0 14px; }
+}
 
 @media (max-width: 640px) {
   #compass { width: 64px; height: 64px; top: calc(58px + env(safe-area-inset-top)); }
@@ -571,8 +591,19 @@ button:focus-visible, a:focus-visible { outline: 2px solid #fff; outline-offset:
   #style-preview::before { height: 30px; }
   /* Three views on the left and four tools on the right fill a phone's width, so the floor buttons sit above. */
   #toolbar, #toolbar-right { gap: 6px; }
-  #toolbar > button, #toolbar-right > button { width: 36px; height: 36px; }
-  #floors { position: fixed; margin-left: 0; left: calc(16px + env(safe-area-inset-left)); bottom: calc(60px + env(safe-area-inset-bottom)); }
-  #floor-prompts { bottom: calc(102px + env(safe-area-inset-bottom)); }
-  #toast { bottom: calc(154px + env(safe-area-inset-bottom)); }
+  #toolbar > button, #toolbar-right > button { width: 38px; height: 38px; }
+  #floors { position: fixed; margin-left: 0; left: calc(16px + env(safe-area-inset-left)); bottom: calc(62px + env(safe-area-inset-bottom)); }
+  #floor-prompts { bottom: calc(106px + env(safe-area-inset-bottom)); }
+  #toast { bottom: calc(158px + env(safe-area-inset-bottom)); }
+}
+
+/* Landscape phones: keep compass and overlays compact when vertical space is tight. */
+@media (max-height: 480px) and (pointer: coarse) {
+  #compass { width: 56px; height: 56px; top: calc(50px + env(safe-area-inset-top)); }
+  #compass-text { font-size: 9px; }
+  #style-picker { height: 38px; }
+  #style-preview { top: calc(58px + env(safe-area-inset-top)); }
+  #style-preview .pic { height: 96px; }
+  #toolbar, #toolbar-right { bottom: calc(10px + env(safe-area-inset-bottom)); }
+  #floor-prompts { bottom: calc(58px + env(safe-area-inset-bottom)); }
 }

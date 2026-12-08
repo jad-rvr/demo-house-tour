@@ -76,10 +76,75 @@ const HINT_MS = 9000;               // the first-visit hint goes after this long
 // guided tour waits.
 const REDUCED_MOTION = !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 const MOTION = REDUCED_MOTION ? 0.5 : 1;
+const IS_MOBILE = (
+  !!globalThis.navigator?.userAgentData?.mobile
+  || /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(globalThis.navigator?.userAgent || '')
+  || (!!globalThis.matchMedia?.('(pointer: coarse)').matches && Math.min(globalThis.screen?.width || innerWidth, globalThis.screen?.height || innerHeight) <= 1024)
+);
+const MOBILE_PREFETCH_CONCURRENCY = 1;
+const MOBILE_PREFETCH_BUDGET_BYTES = 24 * 2 ** 20;
+const MOBILE_MAX_PANO_WIDTH = 4096;
+const MOBILE_DOLLHOUSE_TEX_WIDTH = 1024;
+const MOBILE_MAX_DEPTH_WIDTH = 1024;
 
 const $ = (id) => document.getElementById(id);
 const isFiniteVector = (v) => Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
 const toThree = (x, y, z) => new THREE.Vector3(y * CM, z * CM, -x * CM);
+
+/** Releases the CPU-side pixel buffer once a texture has been uploaded to WebGL or disposed. */
+function releaseTextureSource(texture) {
+  const img = texture?.image;
+  if (!img) return;
+  if (typeof ImageBitmap !== 'undefined' && img instanceof ImageBitmap) {
+    img.close();
+    texture.image = null;
+  } else if (texture.userData?.releaseDataAfterUpload && img.data) {
+    texture.image = { width: img.width, height: img.height, data: null };
+  }
+}
+
+function disposeTexture(texture) {
+  if (!texture) return;
+  releaseTextureSource(texture);
+  texture.dispose();
+  texture.userData.uploaded = false;
+  texture.userData.disposed = true;
+}
+
+/** Resilient off-thread bitmap decode with resize fallback for browsers that reject createImageBitmap options. */
+async function decodeImageBitmap(blob, options = {}) {
+  const base = { imageOrientation: 'from-image', premultiplyAlpha: 'none', colorSpaceConversion: 'none', ...options };
+  try {
+    return await createImageBitmap(blob, base);
+  } catch {
+    const { resizeWidth, resizeHeight } = options;
+    let source;
+    try {
+      source = await createImageBitmap(blob);
+    } catch {
+      const url = URL.createObjectURL(blob);
+      try {
+        source = await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = reject;
+          img.src = url;
+        });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    if (resizeWidth && resizeHeight && (source.width > resizeWidth || source.height > resizeHeight)) {
+      const canvas = document.createElement('canvas');
+      canvas.width = resizeWidth;
+      canvas.height = resizeHeight;
+      canvas.getContext('2d').drawImage(source, 0, 0, resizeWidth, resizeHeight);
+      if (typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) source.close();
+      return canvas;
+    }
+    return source;
+  }
+}
 
 // --- pano math shared by the CPU side ---------------------------------------------------------
 
@@ -260,6 +325,8 @@ const PANO_GLSL = /* glsl */`
 `;
 
 const emptyDepth = new THREE.DataTexture(new Float32Array([0]), 1, 1, THREE.RedFormat, THREE.FloatType);
+emptyDepth.minFilter = emptyDepth.magFilter = THREE.NearestFilter;
+emptyDepth.generateMipmaps = false;
 emptyDepth.needsUpdate = true;
 
 const panoMaterial = new THREE.ShaderMaterial({
@@ -307,7 +374,7 @@ const panoMaterial = new THREE.ShaderMaterial({
     // Crossing into space the pano never saw (behind a foreground edge) is skipped, and the result is
     // marked uncertain (w < 1) so the other pano, which may have seen that space, takes over.
     vec4 traceDepth(vec3 o, vec3 d, vec3 c, float heading, sampler2D depth) {
-      const int STEPS = 48;
+      const int STEPS = ${IS_MOBILE ? 28 : 48};
       const float FAR = 40.0;
       float prevT = 0.0;
       bool prevInFront = true;
@@ -321,7 +388,7 @@ const panoMaterial = new THREE.ShaderMaterial({
         bool inFront = s <= 0.0 || r < s;
         if (!inFront && prevInFront) {
           float lo = prevT, hi = t;
-          for (int k = 0; k < 7; k++) {
+          for (int k = 0; k < ${IS_MOBILE ? 5 : 7}; k++) {
             float m = 0.5 * (lo + hi);
             vec3 vm = o + d * m - c;
             float rm = length(vm);
@@ -403,6 +470,93 @@ const PROJECTIVE_VERTEX = /* glsl */`
         gl_Position = projectionMatrix * viewMatrix * world;
       }`;
 
+const PROJECTIVE_VISIBILITY_GLSL = /* glsl */`
+      // How much of this spot the pano actually saw (0..1), from its depth map. Four taps around the lookup soften
+      // silhouettes so blends don't stair-step. Fragments on the sky sphere (far away) only take a pano's color
+      // where that pano saw nothing nearby in that direction; otherwise near objects get painted into the sky.
+      // gap: how far in front of this spot the pano's view was blocked, relative to distance (0 = seen).
+      float tapSeen(sampler2D depth, vec2 uv, float r, inout float gap) {
+        float s = depthAtUV(depth, uv);
+        if (r > uFar * 2.0) {
+          bool open = s <= 0.0 || s > uFar;
+          gap = min(gap, open ? 0.0 : 1.0);
+          return open ? 1.0 : 0.0;
+        }
+        if (s <= 0.0) return 0.0;
+        float tolerance = 0.04 + 0.015 * r;
+        gap = min(gap, max(r - s, 0.0) / max(r, 0.5));
+        // A walk needs occlusion only. The dollhouse needs a matching captured surface on either side of an edge.
+        float error = uUseFallbackColor > 0.5 ? abs(r - s) : r - s;
+        return 1.0 - smoothstep(tolerance, tolerance * 3.0, error);
+      }
+
+      float visibility(sampler2D depth, vec3 dir, float heading, float r, out float gap) {
+        vec2 uv = panoUV(dir, heading);
+        vec2 texel = 1.0 / vec2(textureSize(depth, 0));
+        gap = 1e3;
+        // The color comes from the center direction, so the center must be seen; the ring of taps only softens
+        // the edge on the visible side.
+        float center = tapSeen(depth, uv, r, gap);
+        // In dollhouse mode (uUseFallbackColor > 0.5) gap is unused, so center == 0 guarantees visibility == 0.
+        if (uUseFallbackColor > 0.5 && center <= 0.0) return 0.0;
+        float ring = 0.0, ringMin = 1.0;
+        for (int k = 0; k < 4; k++) {
+          vec2 o = vec2(k == 0 || k == 2 ? -0.7 : 0.7, k < 2 ? -0.7 : 0.7);
+          float t = tapSeen(depth, uv + o * texel, r, gap);
+          ring += t;
+          ringMin = min(ringMin, t);
+        }
+        // Sky: every tap must be open, or a thin sliver of a nearby object's edge gets painted into the sky.
+        if (r > uFar * 2.0) return center * ringMin;
+        return center * mix(0.35, 1.0, ring * 0.25);
+      }
+`;
+
+const PROJECTIVE_DEPTH_FRAGMENT = /* glsl */`
+      precision highp float;
+      in vec3 vWorld;
+      uniform float uDistanceWeight, uUseFallbackColor, uClipY, uFar;
+      uniform sampler2D uCover;
+      uniform vec4 uCoverBounds;
+      uniform float uHasCover;
+      uniform vec3 uCenter[${SLOTS}];
+      uniform float uHeading[${SLOTS}], uWeight[${SLOTS}], uHasDepth[${SLOTS}];
+      uniform sampler2D uDepth0, uDepth1, uDepth2, uDepth3;
+      out vec4 outColor;
+
+      ${PANO_GLSL}
+      ${PROJECTIVE_VISIBILITY_GLSL}
+
+      float slotWeight(int i, sampler2D depth) {
+        if (uWeight[i] <= 0.0) return 0.0;
+        vec3 v = vWorld - uCenter[i];
+        float r = max(length(v), 1e-4);
+        vec3 dir = v / r;
+        float gap = 0.0;
+        float seen = uHasDepth[i] > 0.5 ? visibility(depth, dir, uHeading[i], r, gap) : 1.0;
+        if (seen <= 0.0) return 0.0;
+        float w = uWeight[i];
+        if (uDistanceWeight > 0.5) w /= (0.05 + r * r * r * r);
+        return w * seen;
+      }
+
+      void main() {
+        if (vWorld.y > uClipY) discard;
+        if (uHasCover > 0.5) {
+          vec2 uv = (vWorld.xz - uCoverBounds.xy) / uCoverBounds.zw;
+          if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) discard;
+          if (texture(uCover, uv).r < 0.5) discard;
+        }
+        if (uUseFallbackColor > 0.5) {
+          float wsum = slotWeight(0, uDepth0);
+          if (wsum <= 1e-5) wsum += slotWeight(1, uDepth1);
+          if (wsum <= 1e-5) wsum += slotWeight(2, uDepth2);
+          if (wsum <= 1e-5) wsum += slotWeight(3, uDepth3);
+          if (wsum <= 1e-5) discard;
+        }
+        outColor = vec4(0.0);
+      }`;
+
 function makeProjectiveMaterial() {
   const uniforms = {
     uOpacity: { value: 1 },
@@ -446,44 +600,7 @@ function makeProjectiveMaterial() {
       out vec4 outColor;
 
       ${PANO_GLSL}
-
-      // How much of this spot the pano actually saw (0..1), from its depth map. Four taps around the lookup soften
-      // silhouettes so blends don't stair-step. Fragments on the sky sphere (far away) only take a pano's color
-      // where that pano saw nothing nearby in that direction; otherwise near objects get painted into the sky.
-      // gap: how far in front of this spot the pano's view was blocked, relative to distance (0 = seen).
-      float tapSeen(sampler2D depth, vec2 uv, float r, inout float gap) {
-        float s = depthAtUV(depth, uv);
-        if (r > uFar * 2.0) {
-          bool open = s <= 0.0 || s > uFar;
-          gap = min(gap, open ? 0.0 : 1.0);
-          return open ? 1.0 : 0.0;
-        }
-        if (s <= 0.0) return 0.0;
-        float tolerance = 0.04 + 0.015 * r;
-        gap = min(gap, max(r - s, 0.0) / max(r, 0.5));
-        // A walk needs occlusion only. The dollhouse needs a matching captured surface on either side of an edge.
-        float error = uUseFallbackColor > 0.5 ? abs(r - s) : r - s;
-        return 1.0 - smoothstep(tolerance, tolerance * 3.0, error);
-      }
-
-      float visibility(sampler2D depth, vec3 dir, float heading, float r, out float gap) {
-        vec2 uv = panoUV(dir, heading);
-        vec2 texel = 1.0 / vec2(textureSize(depth, 0));
-        gap = 1e3;
-        // The color comes from the center direction, so the center must be seen; the ring of taps only softens
-        // the edge on the visible side.
-        float center = tapSeen(depth, uv, r, gap);
-        float ring = 0.0, ringMin = 1.0;
-        for (int k = 0; k < 4; k++) {
-          vec2 o = vec2(k == 0 || k == 2 ? -0.7 : 0.7, k < 2 ? -0.7 : 0.7);
-          float t = tapSeen(depth, uv + o * texel, r, gap);
-          ring += t;
-          ringMin = min(ringMin, t);
-        }
-        // Sky: every tap must be open, or a thin sliver of a nearby object's edge gets painted into the sky.
-        if (r > uFar * 2.0) return center * ringMin;
-        return center * mix(0.35, 1.0, ring * 0.25);
-      }
+      ${PROJECTIVE_VISIBILITY_GLSL}
 
       void addSlot(int i, sampler2D tex, sampler2D depth, vec3 camDir, inout vec4 acc, inout float wsum, inout vec4 soft, inout float softSum) {
         if (uWeight[i] <= 0.0) return;
@@ -492,6 +609,7 @@ function makeProjectiveMaterial() {
         vec3 dir = v / r;
         float gap = 0.0;
         float seen = uHasDepth[i] > 0.5 ? visibility(depth, dir, uHeading[i], r, gap) : 1.0;
+        if (uUseFallbackColor > 0.5 && seen <= 0.0) return;
         float w = uWeight[i];
         // Unstructured-lumigraph style: prefer the pano that sees this spot from the camera's direction.
         if (uUseAngle > 0.5) w *= exp(-8.0 * (1.0 - max(dot(dir, camDir), 0.0)));
@@ -500,10 +618,12 @@ function makeProjectiveMaterial() {
         vec4 c = samplePano(tex, dir, uHeading[i]);
         acc += c * (w * seen);
         wsum += w * seen;
-        // For spots no pano saw, lean on the one whose view was blocked closest to it.
-        float nearly = exp(-gap * 20.0);
-        soft += c * (w * nearly);
-        softSum += w * nearly;
+        if (uUseFallbackColor <= 0.5) {
+          // For spots no pano saw, lean on the one whose view was blocked closest to it.
+          float nearly = exp(-gap * 20.0);
+          soft += c * (w * nearly);
+          softSum += w * nearly;
+        }
       }
 
       void main() {
@@ -548,10 +668,10 @@ function makeDepthPassMaterial(source) {
     side: THREE.DoubleSide,
     colorWrite: false,
     transparent: true, // drawn with the transparent pass, after the solid floor (whose depth it must not cover)
-    // The same discard rules keep unseen or out-of-bound surfaces from occluding the visible floors.
+    // Depth-only shader skips panorama sampling and exits early on the first visible slot, matching the exact discard rules.
     uniforms: source.uniforms,
     vertexShader: source.vertexShader,
-    fragmentShader: source.fragmentShader,
+    fragmentShader: PROJECTIVE_DEPTH_FRAGMENT,
   });
 }
 
@@ -563,6 +683,17 @@ function setSlot(material, index, point, texture, weight) {
   u.uHeading.value[index] = point?.headingRad || 0;
   u.uWeight.value[index] = texture ? weight : 0;
   if (point) u.uCenter.value[index].copy(point.pos);
+}
+
+function clearProjectiveSlots(material) {
+  const u = material?.uniforms;
+  if (!u) return;
+  for (let i = 0; i < SLOTS; i++) {
+    u[`uTex${i}`].value = null;
+    u[`uDepth${i}`].value = emptyDepth;
+    u.uHasDepth.value[i] = 0;
+    u.uWeight.value[i] = 0;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -603,8 +734,14 @@ class TourViewer {
     this.applyTour(this.readTour(tour, baseUrl));
     this.proxyGeometry = null;
     this.leftovers = []; // switched-away styles' scene meshes and points, freed once nothing draws them (setStyle)
+    this.mobile = IS_MOBILE;
+    this.dirty = true;
+    this.contextLost = false;
+    this.isTouchPointer = false;
+    this.inertia = null;
+    this.dollhouseUsesPreview = false;
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, stencil: true });
+    this.renderer = new THREE.WebGLRenderer({ antialias: !this.mobile, stencil: true, powerPreference: 'default' });
     this.renderer.setTransparentSort((a, b) => {
       if (a.groupOrder !== b.groupOrder) return a.groupOrder - b.groupOrder;
       if (a.renderOrder !== b.renderOrder) return a.renderOrder - b.renderOrder;
@@ -612,11 +749,23 @@ class TourViewer {
       if (a.object.userData.ghost && b.object.userData.ghost) return a.id - b.id;
       return b.z - a.z || a.id - b.id;
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.mobile ? 1.5 : 2));
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace; // pixels pass through untouched
     this.renderer.setClearColor(0x1b1c1e); // Matterport-style dark grey behind the dollhouse and plan
     $('stage').appendChild(this.renderer.domElement);
     this.maxTextureSize = this.renderer.capabilities.maxTextureSize;
+    this.maxPanoSize = this.mobile ? Math.min(this.maxTextureSize, MOBILE_MAX_PANO_WIDTH) : this.maxTextureSize;
+
+    this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this.setLoading(true, 'Restoring 3D view…');
+    }, false);
+    this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+      this.contextLost = false;
+      this.setLoading(false);
+      this.recoverAfterContextLost();
+    }, false);
 
     this.camera = new THREE.PerspectiveCamera(75, 1, 0.05, 2000);
     this.camera.rotation.order = 'YXZ';
@@ -637,7 +786,19 @@ class TourViewer {
 
     this.transitionMaterial = makeProjectiveMaterial();
     this.transitionMesh = null;
-    this.meshReady = tour.mesh?.file ? this.loadSceneMesh(tour.mesh.file) : Promise.resolve(null);
+    this.pendingMeshFile = null;
+    this.meshTimer = null;
+    if (tour.mesh?.file) {
+      if (this.mobile) {
+        // Defer loading the 1M-triangle scene mesh until after the first panorama paints on mobile.
+        this.pendingMeshFile = tour.mesh.file;
+        this.meshReady = Promise.resolve(null);
+      } else {
+        this.meshReady = this.loadSceneMesh(tour.mesh.file);
+      }
+    } else {
+      this.meshReady = Promise.resolve(null);
+    }
 
     this.dollhouse = null;
     this.dollhouseMarkers = new THREE.Group();
@@ -647,6 +808,7 @@ class TourViewer {
     this.controls.enabled = false;
     this.controls.enableDamping = true;
     this.controls.maxPolarAngle = Math.PI * 0.49;
+    this.controls.addEventListener('change', () => this.markDirty());
 
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
@@ -663,7 +825,17 @@ class TourViewer {
     this.buildFloorButtons();
     this.buildStylePicker();
     $('btn-dollhouse').hidden = !this.hasDepth;
-    window.addEventListener('resize', () => this.resize());
+    if (!document.fullscreenEnabled && !document.webkitFullscreenEnabled) $('btn-fullscreen').hidden = true;
+    const onResize = () => this.resize();
+    window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', () => {
+      this.resize();
+      setTimeout(() => this.resize(), 150);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) this.markDirty();
+    });
     this.resize();
 
     $('tour-name').textContent = tour.name || 'Tour';
@@ -672,7 +844,39 @@ class TourViewer {
       $('tour-subtitle').textContent = tour.subtitle;
       $('tour-subtitle').hidden = false;
     }
-    this.renderer.setAnimationLoop(() => this.frame());
+    this.renderer.setAnimationLoop(() => this.frame(false));
+  }
+
+  markDirty() { this.dirty = true; }
+
+  recoverAfterContextLost() {
+    const wasOverview = this.isOverview();
+    this.dropDollhouse();
+    this.textures.clear();
+    this.uploadQueue = [];
+    emptyDepth.needsUpdate = true;
+    for (const p of this.points.values()) {
+      p.tex = null;
+      p.dollhouseTexture = null;
+      p.dollhouseTex = null;
+      p.depthPromise = null;
+      p.depth = null;
+    }
+    if (this.current) {
+      const here = this.current;
+      Promise.all([
+        this.requestTier(here, here.preview ? 'preview' : 'image', 4),
+        this.loadDepth(here),
+      ]).then(() => {
+        if (this.current !== here) return;
+        this.setPanoA(here);
+        this.requestTier(here, 'medium', 3);
+        this.requestTier(here, 'image', 2);
+        if (wasOverview) this.ensureDollhouse(false);
+        this.markDirty();
+      });
+    }
+    this.markDirty();
   }
 
   // --- data ----------------------------------------------------------------------------------
@@ -784,9 +988,9 @@ class TourViewer {
   url(file) { return new URL(file, this.baseUrl).href; }
 
   /** Decoded off the main thread, so big panoramas don't freeze the view while they load. */
-  loadPanoTexture(file, options = {}) {
+  loadPanoTexture(file, options = {}, { anisotropy = null } = {}) {
     return this.fetchBlob(this.url(file))
-      .then((blob) => createImageBitmap(blob, { imageOrientation: 'from-image', premultiplyAlpha: 'none', colorSpaceConversion: 'none', ...options }))
+      .then((blob) => decodeImageBitmap(blob, options))
       .then((bitmap) => {
       const texture = new THREE.Texture(bitmap);
       texture.colorSpace = THREE.NoColorSpace;
@@ -794,29 +998,61 @@ class TourViewer {
       texture.wrapT = THREE.ClampToEdgeWrapping;
       texture.flipY = false;
       texture.minFilter = THREE.LinearMipmapLinearFilter;
-      texture.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+      const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+      texture.anisotropy = anisotropy ?? (this.mobile ? Math.min(4, maxAniso) : maxAniso);
+      texture.userData.width = bitmap.width;
+      texture.userData.height = bitmap.height;
+      texture.userData.releaseAfterUpload = true;
       texture.needsUpdate = true;
       return texture;
     });
   }
 
-  loadTexture(file) {
-    if (!this.textures.has(file)) {
-      const promise = this.loadPanoTexture(file);
-      promise.catch(() => this.textures.delete(file));
-      this.textures.set(file, promise);
+  loadTexture(file, options = {}) {
+    const key = options.resizeWidth ? `${file}@${options.resizeWidth}x${options.resizeHeight}` : file;
+    if (!this.textures.has(key)) {
+      const promise = this.loadPanoTexture(file, options);
+      promise.catch(() => this.textures.delete(key));
+      this.textures.set(key, promise);
     }
-    return this.textures.get(file);
+    return this.textures.get(key);
   }
 
   /**
-   * What the dollhouse draws for a point: its preview, which eviction never touches. A tour without previews gets
-   * a 2K copy of the full image of its own, outside the tiers, so eviction can't dispose what the dollhouse shows
-   * (and the dollhouse doesn't hold every full-resolution image on the GPU).
+   * What the dollhouse draws for a point: its preview on desktop (which eviction never touches), or a dedicated 1K copy
+   * on mobile so 20-35 dollhouse textures fit cleanly inside iOS Safari's GPU/RAM budget.
    */
   dollhouseTexture(point) {
-    if (point.preview) return this.requestTier(point, 'preview');
-    point.dollhouseTexture ??= this.loadPanoTexture(point.image, { resizeWidth: 2048, resizeHeight: 1024, resizeQuality: 'high' })
+    if (this.mobile && (this.tour.width || 0) > MOBILE_DOLLHOUSE_TEX_WIDTH) {
+      const src = point.preview || point.image;
+      point.dollhouseTexture ??= this.loadPanoTexture(
+        src,
+        { resizeWidth: MOBILE_DOLLHOUSE_TEX_WIDTH, resizeHeight: MOBILE_DOLLHOUSE_TEX_WIDTH / 2, resizeQuality: 'medium' },
+        { anisotropy: 1 },
+      ).then((texture) => {
+        if (this.retired.has(point)) {
+          disposeTexture(texture);
+          return null;
+        }
+        point.dollhouseTex = texture;
+        return texture;
+      }).catch((error) => { console.warn('Could not load', src, error); point.dollhouseTexture = null; return null; });
+      return point.dollhouseTexture;
+    }
+    if (point.preview) {
+      this.dollhouseUsesPreview = true;
+      return this.requestTier(point, 'preview');
+    }
+    const size = this.mobile ? MOBILE_DOLLHOUSE_TEX_WIDTH : 2048;
+    point.dollhouseTexture ??= this.loadPanoTexture(point.image, { resizeWidth: size, resizeHeight: size / 2, resizeQuality: 'high' })
+      .then((texture) => {
+        if (this.retired.has(point)) {
+          disposeTexture(texture);
+          return null;
+        }
+        point.dollhouseTex = texture;
+        return texture;
+      })
       .catch((error) => { console.warn('Could not load', point.image, error); point.dollhouseTexture = null; return null; });
     return point.dollhouseTexture;
   }
@@ -836,22 +1072,26 @@ class TourViewer {
   requestTier(point, tier, priority = 1, { upload = true } = {}) {
     const file = this.tierFile(point, tier);
     if (!file) return Promise.resolve(null);
-    if (tier === 'image' && point.preview && (this.tour.width || 0) > this.maxTextureSize) return Promise.resolve(null);
+    const hasSmaller = !!(point.medium || point.preview);
+    if (tier === 'image' && hasSmaller && (this.tour.width || 0) > this.maxPanoSize) return Promise.resolve(null);
+    const decodeOptions = (tier === 'image' && !hasSmaller && (this.tour.width || 0) > this.maxPanoSize)
+      ? { resizeWidth: this.maxPanoSize, resizeHeight: this.maxPanoSize / 2, resizeQuality: 'high' }
+      : {};
     point.tex ??= {};
     if (point.tex[tier]) {
       point.tex[tier].userData.lastUsed = performance.now();
       if (upload) this.queueUpload(point.tex[tier], priority);
       return Promise.resolve(point.tex[tier]);
     }
-    return this.loadTexture(file).then((texture) => {
+    return this.loadTexture(file, decodeOptions).then((texture) => {
       if (this.retired.has(point)) {
         this.textures.delete(file);
-        texture.dispose();
+        disposeTexture(texture);
         return null;
       }
       point.tex[tier] = texture;
       texture.userData.lastUsed = performance.now();
-      texture.userData.large = tier === 'image';
+      texture.userData.large = tier === 'image' || (this.mobile && tier === 'medium');
       if (upload) this.queueUpload(texture, priority);
       this.evictTextures();
       return texture;
@@ -865,21 +1105,23 @@ class TourViewer {
    * for a moment, so its longer pause lands on a frame where nothing moves.
    */
   queueUpload(texture, priority = 1) {
-    if (!texture || texture.userData.uploaded) return;
+    if (!texture || texture.userData.uploaded || texture.userData.disposed) return;
     texture.userData.uploadPriority = Math.max(texture.userData.uploadPriority ?? 0, priority);
     if (!this.uploadQueue.includes(texture)) this.uploadQueue.push(texture);
   }
 
   uploadNow(texture) {
-    if (!texture || texture.userData.uploaded) return;
+    if (!texture || texture.userData.uploaded || texture.userData.disposed || this.contextLost) return;
     this.renderer.initTexture(texture);
     texture.userData.uploaded = true;
+    if (texture.userData.releaseAfterUpload || texture.userData.releaseDataAfterUpload) releaseTextureSource(texture);
     const index = this.uploadQueue.indexOf(texture);
     if (index >= 0) this.uploadQueue.splice(index, 1);
+    this.markDirty();
   }
 
   pumpUploads(now) {
-    if (!this.uploadQueue.length || this.transition || this.fly || this.dragging) return;
+    if (!this.uploadQueue.length || this.transition || this.fly || this.dragging || this.inertia || this.contextLost) return;
     const idleFor = now - this.lastInteraction;
     if (idleFor < 120) return;
     this.uploadQueue.sort((a, b) => b.userData.uploadPriority - a.userData.uploadPriority);
@@ -892,9 +1134,11 @@ class TourViewer {
   /** A walk to this point is likely (it's hovered, or next to us): get its textures and depth onto the GPU. */
   prefetchForWalk(point, priority, { full = false } = {}) {
     this.loadDepth(point).then((depth) => depth && this.queueUpload(depth.texture, priority));
-    this.requestTier(point, point.preview ? 'preview' : 'image', priority).then(() => this.requestTier(point, 'medium', priority)).then(() => {
+    this.requestTier(point, point.preview ? 'preview' : 'image', priority).then(() => {
+      if (!this.mobile) return this.requestTier(point, 'medium', priority);
+    }).then(() => {
       // Hovered: also decode the full image, so it is sharp moments after arriving rather than after a download.
-      if (full) this.requestTier(point, 'image', priority, { upload: false });
+      if (full && !this.mobile) this.requestTier(point, 'image', priority, { upload: false });
     });
   }
 
@@ -909,12 +1153,30 @@ class TourViewer {
     return [allowFull ? t.image : null, t.medium, t.preview, t.image].find(usable) || null;
   }
 
+  unbindTexture(texture) {
+    if (!texture) return;
+    const pu = panoMaterial.uniforms;
+    if (pu.uTexA.value === texture) pu.uTexA.value = null;
+    if (pu.uTexB.value === texture) pu.uTexB.value = null;
+    if (pu.uDepthA.value === texture) { pu.uDepthA.value = emptyDepth; pu.uHasDepthA.value = 0; }
+    if (pu.uDepthB.value === texture) { pu.uDepthB.value = emptyDepth; pu.uHasDepthB.value = 0; }
+    const tu = this.transitionMaterial?.uniforms;
+    if (tu) {
+      for (let i = 0; i < SLOTS; i++) {
+        if (tu[`uTex${i}`].value === texture) { tu[`uTex${i}`].value = null; tu.uWeight.value[i] = 0; }
+        if (tu[`uDepth${i}`].value === texture) { tu[`uDepth${i}`].value = emptyDepth; tu.uHasDepth.value[i] = 0; }
+      }
+    }
+  }
+
   evictTextures() {
     // Everything on screen, plus the points a walk that is still loading will draw (pendingWalk) and the pano a
     // dollhouse flight dissolves in or out (fly.panoPoint).
     const keep = new Set([this.current, this.transition?.from, this.transition?.to, ...(this.transition?.fills || []),
       ...this.pendingWalk, this.fly?.panoPoint].filter(Boolean));
-    const budgets = { image: 2, medium: 6 };
+    const budgets = this.mobile
+      ? { image: 1, medium: 2, ...(this.dollhouseUsesPreview ? {} : { preview: 4 }) }
+      : { image: 2, medium: 6 };
     for (const tier of Object.keys(budgets)) {
       const holders = [...this.points.values()].filter((p) => p.tex?.[tier]);
       const evictable = holders.filter((p) => !keep.has(p))
@@ -925,13 +1187,22 @@ class TourViewer {
         const texture = p.tex[tier];
         p.tex[tier] = null;
         this.textures.delete(this.tierFile(p, tier));
-        texture.dispose(); // frees the GPU copy; three re-uploads if something still draws it
-        texture.userData.uploaded = false;
-        texture.userData.disposed = true;
+        this.unbindTexture(texture);
+        disposeTexture(texture); // frees both GPU memory and any unuploaded ImageBitmap
         const queued = this.uploadQueue.indexOf(texture);
         if (queued >= 0) this.uploadQueue.splice(queued, 1);
       }
     }
+  }
+
+  /** Starts the deferred mobile scene mesh load on demand (e.g. when entering dollhouse or after first paint). */
+  ensureSceneMesh() {
+    if (this.pendingMeshFile) {
+      const file = this.pendingMeshFile;
+      this.pendingMeshFile = null;
+      this.meshReady = this.loadSceneMesh(file);
+    }
+    return this.meshReady;
   }
 
   /** The scene's real geometry, exported from Unreal (positions only). */
@@ -1041,15 +1312,18 @@ class TourViewer {
       point.depthPromise = (async () => {
         const blob = await this.fetchBlob(this.url(point.depthFile));
         // Decoded off the main thread (see decodeDepthBlob), so loading depth never costs a frame.
-        const { w, h, halves, cw, ch, meters } = await decodeDepthBlob(blob);
+        const { w, h, halves, cw, ch, meters } = await decodeDepthBlob(blob, this.mobile ? MOBILE_MAX_DEPTH_WIDTH : 0);
         const texture = new THREE.DataTexture(halves, w, h, THREE.RedFormat, THREE.HalfFloatType);
         texture.minFilter = texture.magFilter = THREE.NearestFilter;
         texture.wrapS = THREE.RepeatWrapping;
         texture.generateMipmaps = false;
+        texture.userData.width = w;
+        texture.userData.height = h;
+        texture.userData.releaseDataAfterUpload = true;
         texture.needsUpdate = true;
         point.depth = { w: cw, h: ch, data: meters, texture };
         if (this.retired.has(point)) {
-          texture.dispose();
+          disposeTexture(texture);
           return null;
         }
         this.queueUpload(texture, 2);
@@ -1160,7 +1434,10 @@ class TourViewer {
   /** Points the full-screen pano at a point (standing there, or the destination of a fly back from the dollhouse). */
   setPanoA(point) {
     const u = panoMaterial.uniforms;
-    u.uTexA.value = this.bestTexture(point);
+    const tex = this.bestTexture(point);
+    if (tex && !tex.userData.uploaded) this.uploadNow(tex);
+    if (point.depth?.texture && !point.depth.texture.userData.uploaded) this.uploadNow(point.depth.texture);
+    u.uTexA.value = tex;
     u.uTexB.value = u.uTexA.value;
     u.uDepthA.value = point.depth?.texture || emptyDepth;
     u.uHasDepthA.value = point.depth ? 1 : 0;
@@ -1168,6 +1445,7 @@ class TourViewer {
     u.uHeadingA.value = point.headingRad;
     u.uFloorA.value = point.floorPos.y;
     u.uMix.value = 0;
+    this.markDirty();
   }
 
   setCurrent(point) {
@@ -1185,19 +1463,26 @@ class TourViewer {
     this.minimap.draw();
     if (this.mode === 'plan') this.planView.draw();
 
-    // Full resolution for where you stand. For every circle you could click: preview and depth; for the six
-    // closest also the 4K walking copy. Hovering a circle bumps that point to the front (see frame()).
-    this.requestTier(point, 'image', 3);
+    // Full resolution (desktop) or 4K medium (mobile) for where you stand.
+    if (this.mobile) {
+      this.requestTier(point, 'medium', 3);
+      this.requestTier(point, 'image', 2);
+    } else {
+      this.requestTier(point, 'image', 3);
+    }
     // The other end of a stair is reachable from its prompt even where no circle shows it.
     const reachable = [...new Set([...this.markers.children.map((c) => c.userData.point), ...this.stairChoices.map((o) => o.target)])]
       .sort((a, b) => a.pos.distanceTo(point.pos) - b.pos.distanceTo(point.pos));
-    reachable.forEach((n, i) => {
+    const previewLimit = this.mobile ? 2 : reachable.length;
+    const mediumLimit = this.mobile ? 0 : 6;
+    reachable.slice(0, previewLimit).forEach((n, i) => {
       this.loadDepth(n).then((depth) => depth && this.queueUpload(depth.texture, 2));
       this.requestTier(n, n.preview ? 'preview' : 'image', 2).then(() => {
-        if (i < 6) this.requestTier(n, 'medium', 1.5);
+        if (i < mediumLimit) this.requestTier(n, 'medium', 1.5);
       });
     });
     this.evictTextures();
+    this.markDirty();
   }
 
   goToFloor(index) {
@@ -1399,13 +1684,19 @@ class TourViewer {
     const share = () => (this.proxyGeometry ? 0.3 : 1);
     const report = () => this.progress(`Building dollhouse ${Math.round(100 * (share() * done / points.length + (1 - share()) * grouped))}%`);
     report();
-    const loads = Promise.all(points.map(async (p) => {
-      await Promise.all([this.loadDepth(p), this.dollhouseTexture(p)]);
-      done++;
-      report();
+    // Concurrency-limited decode pool avoids spawning 20-35 parallel AVIF/WebP decodes at once on mobile.
+    let nextIndex = 0;
+    const workers = Math.min(points.length, this.mobile ? 2 : 6);
+    const loads = Promise.all(Array.from({ length: workers }, async () => {
+      while (nextIndex < points.length && this.tour === tour) {
+        const p = points[nextIndex++];
+        await Promise.all([this.loadDepth(p), this.dollhouseTexture(p)]);
+        done++;
+        report();
+      }
     }));
 
-    await this.meshReady;
+    await this.ensureSceneMesh();
     // A point whose depth failed to load still takes part in the mesh dollhouse, with colour only (see setSlot).
     const meshGroup = this.proxyGeometry
       ? this.buildMeshDollhouse(points, (fraction) => { grouped = fraction; report(); })
@@ -1483,6 +1774,7 @@ class TourViewer {
     this.hoverKey = null;
     group.visible = this.isOverview();
     if (this.isOverview()) this.updateDollhouseVisibility();
+    this.markDirty();
     return group;
   }
 
@@ -1711,7 +2003,7 @@ class TourViewer {
       // The arrays are copied, not transferred: walks keep raycasting the scene mesh meanwhile. They go in slices, each
       // in its own task: one message with all of a 13M-triangle mesh blocked the page for about 100 ms.
       const { positions, index, ...rest } = input;
-      const SLICE = 1 << 22;
+      const SLICE = this.mobile ? (1 << 19) : (1 << 22);
       for (const [name, array] of Object.entries({ positions, index })) {
         worker.postMessage({ name, type: array.constructor.name, length: array.length });
         for (let offset = 0; offset < array.length; offset += SLICE) {
@@ -1852,6 +2144,7 @@ class TourViewer {
       if (!selected) this.setMeshOpacity(mesh, DOLLHOUSE_GHOST_OPACITY);
     }
     for (const circle of this.dollhouseMarkers.children) circle.visible = circle.userData.point.floor === this.dollhouseFloor;
+    this.markDirty();
   }
 
   /**
@@ -1891,6 +2184,7 @@ class TourViewer {
       if (!mesh.userData.ghost) continue;
       this.setMeshOpacity(mesh, mesh.userData.floor === floor ? DOLLHOUSE_GHOST_HOVER_OPACITY : DOLLHOUSE_GHOST_OPACITY);
     }
+    this.markDirty();
   }
 
   /** The floor a click would select: a faint floor under the pointer with no part of the selected floor in front. */
@@ -1912,6 +2206,7 @@ class TourViewer {
       if (uniforms) uniforms.uHighlight.value = room && mesh.userData.room === room ? 1 : 0;
     }
     for (const label of this.roomLabels || []) label.el.classList.toggle('hot', label.key === room);
+    this.markDirty();
   }
 
   /** The dollhouse and the 3D floor plan are both views of the model from outside. */
@@ -2077,61 +2372,106 @@ class TourViewer {
   bindInput() {
     const canvas = this.renderer.domElement;
     let drag = null;
-    // Pointers down on the canvas, for the two-finger pinch zoom in 360.
+    // Pointers down on the canvas, for two-finger pinch zoom in 360 and multi-touch tap suppression in all modes.
     const pointers = new Map();
     let pinch = null;
+    let gestureHadMultiTouch = false;
     const spread = () => {
       const [a, b] = [...pointers.values()];
-      return Math.hypot(a.x - b.x, a.y - b.y);
+      return a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
     };
+    const tapSlop = (isTouch) => (isTouch ? 12 : 6);
+
+    // Prevent iOS Safari native pinch-zoom from hijacking two-finger gestures on the canvas.
+    const preventGesture = (e) => e.preventDefault();
+    canvas.addEventListener('gesturestart', preventGesture, { passive: false });
+    canvas.addEventListener('gesturechange', preventGesture, { passive: false });
 
     canvas.addEventListener('pointerdown', (e) => {
       // Taps have no pointermove before them, so aim from here.
       this.updatePointer(e);
       this.closeTag();
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (pointers.size === 2 && this.mode === 'pano') {
-        // A second finger turns the drag into a pinch, and the gesture is no longer a tap.
-        pinch = { spread: spread(), zoom: this.zoom };
+      this.inertia = null;
+      const isTouch = e.pointerType === 'touch';
+      if (isTouch) this.cursor.visible = false;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, isTouch });
+      if (this.mode === 'pano') {
+        try { canvas.setPointerCapture(e.pointerId); } catch {}
+      }
+      if (pointers.size >= 2) {
+        // Any multi-finger gesture cancels single-finger drag and can never fire a tap click.
+        gestureHadMultiTouch = true;
         drag = null;
-        this.dragging = true;
+        if (this.mode === 'pano' && pointers.size === 2) {
+          const s = spread();
+          pinch = s > 1 ? { spread: s, zoom: this.zoom } : null;
+          this.dragging = true;
+          this.hideHint();
+          this.markDirty();
+        }
         return;
       }
-      drag = { x: e.clientX, y: e.clientY, moved: 0 };
-      if (this.mode === 'pano') {
-        canvas.setPointerCapture(e.pointerId);
-        $('stage').classList.add('dragging');
-      }
+      gestureHadMultiTouch = false;
+      drag = {
+        id: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        x: e.clientX,
+        y: e.clientY,
+        maxDist: 0,
+        isTouch,
+        vx: 0,
+        vy: 0,
+        lastTime: performance.now(),
+      };
+      if (this.mode === 'pano') $('stage').classList.add('dragging');
     });
 
     canvas.addEventListener('pointermove', (e) => {
       this.updatePointer(e);
-      if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (pinch && pointers.size >= 2) {
+      const tracked = pointers.get(e.pointerId);
+      if (tracked) {
+        tracked.x = e.clientX;
+        tracked.y = e.clientY;
+      }
+      if (pinch && pointers.size >= 2 && this.mode === 'pano') {
         this.lastInteraction = performance.now();
         const now = spread();
-        if (now > 0) {
+        if (now > 1 && pinch.spread > 1) {
           this.zoom = THREE.MathUtils.clamp(pinch.zoom * pinch.spread / now, ZOOM_MIN, ZOOM_MAX);
           this.updateFov();
+          this.markDirty();
         }
         return;
       }
       // Only moving the view counts: hovering alone used to hold back the full-resolution upload indefinitely,
       // so the view stayed on the 4K copy for as long as the mouse kept moving.
-      if (!drag) return;
-      this.lastInteraction = performance.now();
+      if (!drag || drag.id !== e.pointerId) return;
+      const now = performance.now();
+      this.lastInteraction = now;
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
-      drag.moved += Math.abs(dx) + Math.abs(dy);
+      const dist = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
+      drag.maxDist = Math.max(drag.maxDist, dist);
       drag.x = e.clientX;
       drag.y = e.clientY;
-      this.dragging = drag.moved > 6;
+      this.dragging = drag.maxDist > tapSlop(drag.isTouch);
       if (this.dragging) this.hideHint();
       if (this.mode !== 'pano') return; // OrbitControls handles the dollhouse
       // Grab-to-pan: the view follows the pointer at a rate that matches the current zoom.
-      const radiansPerPixel = THREE.MathUtils.degToRad(this.camera.fov) / canvas.clientHeight;
-      this.yaw += dx * radiansPerPixel;
-      this.pitch = THREE.MathUtils.clamp(this.pitch + dy * radiansPerPixel, -1.45, 1.45);
+      const radiansPerPixel = THREE.MathUtils.degToRad(this.camera.fov) / Math.max(1, canvas.clientHeight);
+      const dYaw = dx * radiansPerPixel;
+      const dPitch = dy * radiansPerPixel;
+      this.yaw += dYaw;
+      this.pitch = THREE.MathUtils.clamp(this.pitch + dPitch, -1.45, 1.45);
+      if (drag.isTouch) {
+        const dtSec = Math.max((now - drag.lastTime) / 1000, 0.008);
+        const blend = 0.45;
+        drag.vx = drag.vx * (1 - blend) + THREE.MathUtils.clamp(dYaw / dtSec, -8, 8) * blend;
+        drag.vy = drag.vy * (1 - blend) + THREE.MathUtils.clamp(dPitch / dtSec, -6, 6) * blend;
+      }
+      drag.lastTime = now;
+      this.markDirty();
     });
 
     const release = (e) => {
@@ -2139,11 +2479,44 @@ class TourViewer {
       if (pointers.size < 2) pinch = null;
     };
     const end = (e) => {
+      const finishingDrag = drag && drag.id === e.pointerId ? drag : null;
+      const wasTap = !!finishingDrag && !gestureHadMultiTouch && finishingDrag.maxDist <= tapSlop(finishingDrag.isTouch);
+      const now = performance.now();
+      if (finishingDrag && finishingDrag.isTouch && !wasTap && this.mode === 'pano' && !REDUCED_MOTION
+        && (now - finishingDrag.lastTime) < 80 && Math.hypot(finishingDrag.vx, finishingDrag.vy) > 0.15) {
+        this.inertia = { vx: finishingDrag.vx, vy: finishingDrag.vy };
+      }
       release(e);
-      $('stage').classList.remove('dragging');
-      if (drag && drag.moved < 6) this.click();
-      drag = null;
-      this.dragging = false;
+      if (pointers.size === 1 && this.mode === 'pano') {
+        // Lifting one finger after a pinch smoothly resumes single-finger panning (without allowing a tap click).
+        const [[remainId, remain]] = pointers.entries();
+        drag = {
+          id: remainId,
+          startX: remain.x,
+          startY: remain.y,
+          x: remain.x,
+          y: remain.y,
+          maxDist: Infinity,
+          isTouch: remain.isTouch,
+          vx: 0,
+          vy: 0,
+          lastTime: now,
+        };
+        this.dragging = true;
+        return;
+      }
+      if (pointers.size === 0) {
+        $('stage').classList.remove('dragging');
+        drag = null;
+        this.dragging = false;
+        gestureHadMultiTouch = false;
+        if (wasTap) {
+          this.updatePointer(e);
+          this.click();
+        }
+      } else if (finishingDrag) {
+        drag = null;
+      }
     };
     canvas.addEventListener('pointerup', end);
     // A drag the browser takes over or loses (touch gesture, focus change) must end too: a stuck `dragging` hid the
@@ -2154,21 +2527,29 @@ class TourViewer {
         pointers.clear();
         pinch = null;
       }
-      drag = null;
-      this.dragging = false;
-      $('stage').classList.remove('dragging');
+      if (pointers.size === 0) {
+        drag = null;
+        this.dragging = false;
+        gestureHadMultiTouch = false;
+        this.inertia = null;
+        $('stage').classList.remove('dragging');
+      } else if (drag && e?.pointerId === drag.id) {
+        drag = null;
+      }
     };
     canvas.addEventListener('pointercancel', cancel);
-    canvas.addEventListener('lostpointercapture', (e) => { if (drag) cancel(e); });
+    canvas.addEventListener('lostpointercapture', (e) => { if (pointers.has(e.pointerId)) cancel(e); });
     window.addEventListener('blur', () => cancel());
 
     canvas.addEventListener('wheel', (e) => {
       this.lastInteraction = performance.now();
+      this.inertia = null;
       this.stopGuided();
       if (this.mode !== 'pano') return;
       e.preventDefault();
       this.zoom = THREE.MathUtils.clamp(this.zoom * Math.exp(e.deltaY * 0.001), ZOOM_MIN, ZOOM_MAX);
       this.updateFov();
+      this.markDirty();
     }, { passive: false });
 
     // The guided tour hands control back at the first press anywhere except its own button.
@@ -2179,12 +2560,13 @@ class TourViewer {
     window.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       this.lastInteraction = performance.now();
+      this.inertia = null;
       if (e.key !== 'p' && e.key !== 'P') this.stopGuided();
       const step = 0.08;
-      if (e.key === 'ArrowLeft') this.yaw += step;
-      else if (e.key === 'ArrowRight') this.yaw -= step;
-      else if (e.key === 'ArrowUp') this.pitch = Math.min(this.pitch + step, 1.45);
-      else if (e.key === 'ArrowDown') this.pitch = Math.max(this.pitch - step, -1.45);
+      if (e.key === 'ArrowLeft') { this.yaw += step; this.markDirty(); }
+      else if (e.key === 'ArrowRight') { this.yaw -= step; this.markDirty(); }
+      else if (e.key === 'ArrowUp') { this.pitch = Math.min(this.pitch + step, 1.45); this.markDirty(); }
+      else if (e.key === 'ArrowDown') { this.pitch = Math.max(this.pitch - step, -1.45); this.markDirty(); }
       else if (e.key === 'f' || e.key === 'F') toggleFullscreen();
       else if (e.key === 'm' || e.key === 'M') this.toggleMeasure();
       else if (e.key === 'p' || e.key === 'P') this.toggleGuided();
@@ -2209,8 +2591,11 @@ class TourViewer {
 
   updatePointer(e) {
     const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return;
     this.pointer.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
-    this.pointerActive = true;
+    this.isTouchPointer = e.pointerType === 'touch';
+    this.pointerActive = !this.isTouchPointer;
+    if (!this.isTouchPointer) this.markDirty();
   }
 
   /**
@@ -2362,6 +2747,7 @@ class TourViewer {
       this.minimap.resize();
       this.minimap.draw();
     }
+    this.markDirty();
   }
 
   hasPlans() { return [...this.floors.values()].some((f) => f.plan); }
@@ -2429,11 +2815,13 @@ class TourViewer {
   }
 
   resize() {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const stage = $('stage');
+    const w = Math.round(stage?.clientWidth || window.innerWidth);
+    const h = Math.round(stage?.clientHeight || window.innerHeight);
     // A hidden or minimized window can report 0 x 0: the aspect would be NaN, and a camera placed from it (the
     // dollhouse view, the fly back to a point) stays NaN for good. Keep the last real size instead.
     if (!(w > 0 && h > 0)) return;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.mobile ? 1.5 : 2));
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
     this.updateFov();
@@ -2442,6 +2830,8 @@ class TourViewer {
     this.planView.resize();
     this.minimap.draw();
     if (this.mode === 'plan') this.planView.draw();
+    if (this.openedTag) this.positionCard();
+    this.markDirty();
   }
 
   // --- background preloading ----------------------------------------------------------------
@@ -2454,7 +2844,13 @@ class TourViewer {
   fetchBlob(url) {
     this.requestedUrls.add(url);
     const cached = this.prefetched.get(url);
-    return cached ? cached.then((blob) => blob || fetchBlobNow(url)) : fetchBlobNow(url);
+    if (!cached) return fetchBlobNow(url);
+    // Drop the cached Blob once handed off so JS heap doesn't duplicate the browser HTTP cache.
+    this.prefetched.delete(url);
+    return cached.then((blob) => {
+      if (blob) this.prefetchBytes = Math.max(0, this.prefetchBytes - blob.size);
+      return blob || fetchBlobNow(url);
+    });
   }
 
   /** A style's tour.json, fetched once. */
@@ -2475,16 +2871,29 @@ class TourViewer {
   }
 
   afterArrival(point) {
+    // On mobile, start the scene mesh after the first panorama is already visible on screen.
+    if (this.mobile && this.pendingMeshFile && !this.meshTimer) {
+      this.meshTimer = setTimeout(() => {
+        this.meshTimer = null;
+        this.ensureSceneMesh();
+      }, 400);
+    }
     // Other styles' copy of this spot first: the walking copy when there is one, so a switch here lands sharp.
     for (const style of this.otherStyles()) {
       this.styleTour(style).then((tour) => {
         const same = tour.points?.find((q) => q.id === point.id);
-        if (same) this.enqueuePrefetch(tourFiles({ points: [same] }, new URL('./', style.url), null, ['medium', 'preview', 'depth']), true);
+        if (same) this.enqueuePrefetch(tourFiles({ points: [same] }, new URL('./', style.url), null, this.mobile ? ['preview', 'depth'] : ['medium', 'preview', 'depth']), true);
       }).catch(() => {});
     }
     if (this.prefetchQueue) return;
-    // First arrival: the whole tour, nearest first, then a dollhouse in the background.
+    // First arrival: the whole tour, nearest first, then a dollhouse in the background (desktop only).
     this.prefetchQueue = [];
+    if (this.mobile) {
+      // On mobile, only prefetch the nearest few points' previews/depth to avoid burning bandwidth and RAM.
+      const near = tourFiles(this.tour, this.baseUrl, point.position, ['preview', 'depth']).slice(0, 8);
+      this.enqueuePrefetch(near);
+      return;
+    }
     this.enqueuePrefetch(tourFiles(this.tour, this.baseUrl, point.position, ['preview', 'depth']));
     for (const style of this.otherStyles()) {
       this.styleTour(style).then((tour) => {
@@ -2496,7 +2905,7 @@ class TourViewer {
 
   /** The dollhouse starts building a moment after arriving, when the first panorama has settled. */
   backgroundDollhouseLater() {
-    if (!this.hasDepth) return;
+    if (!this.hasDepth || this.mobile) return;
     clearTimeout(this.dollhouseTimer);
     this.dollhouseTimer = setTimeout(() => {
       if (!this.dollhousePromise) this.ensureDollhouse(true);
@@ -2512,7 +2921,9 @@ class TourViewer {
   }
 
   pumpPrefetch() {
-    while (this.prefetchRunning < PREFETCH_CONCURRENCY && this.prefetchQueue?.length && this.prefetchBytes < PREFETCH_BUDGET_BYTES) {
+    const concurrency = this.mobile ? MOBILE_PREFETCH_CONCURRENCY : PREFETCH_CONCURRENCY;
+    const budget = this.mobile ? MOBILE_PREFETCH_BUDGET_BYTES : PREFETCH_BUDGET_BYTES;
+    while (this.prefetchRunning < concurrency && this.prefetchQueue?.length && this.prefetchBytes < budget) {
       if (this.transition || this.fly || this.dragging) {
         clearTimeout(this.prefetchTimer);
         this.prefetchTimer = setTimeout(() => this.pumpPrefetch(), 250);
@@ -2557,6 +2968,10 @@ class TourViewer {
       this.hideStylePreview();
       this.setStyle(id);
     };
+    let lastTouchDown = 0;
+    picker.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'touch') lastTouchDown = performance.now();
+    }, true);
     picker.onpointerenter = () => clearTimeout(this.stylePreviewHideTimer);
     picker.onpointerleave = () => this.scheduleStylePreviewHide();
     preview.onpointerenter = () => clearTimeout(this.stylePreviewHideTimer);
@@ -2578,8 +2993,15 @@ class TourViewer {
         this.setStyle(style.id);
       };
       // A look before switching (ResVR, Oct 14): this spot in that style, the way you're facing.
-      item.onpointerenter = () => this.showStylePreview(style, item);
-      item.onfocus = () => this.showStylePreview(style, item);
+      // Skip touch-synthesized enter/focus so tapping a swatch switches on the first tap without flashing a preview.
+      item.onpointerenter = (event) => {
+        if (event.pointerType === 'touch') return;
+        this.showStylePreview(style, item);
+      };
+      item.onfocus = () => {
+        if (performance.now() - lastTouchDown < 500) return;
+        this.showStylePreview(style, item);
+      };
       item.onblur = (event) => {
         if (!preview.contains(event.relatedTarget)) this.scheduleStylePreviewHide();
       };
@@ -2719,9 +3141,19 @@ class TourViewer {
     // In the dollhouse, the old model draws the old scene mesh's positions until it is replaced: freeing that mesh now
     // would only upload them again.
     const oldMesh = this.dropSceneMesh(!overview);
-    this.meshReady = next.tour.mesh?.file ? this.loadSceneMesh(next.tour.mesh.file) : Promise.resolve(null);
-    // The new style's files move to the front of the preload queue.
-    this.enqueuePrefetch(tourFiles(next.tour, next.baseUrl, here.position, ['preview', 'depth']), true);
+    if (next.tour.mesh?.file) {
+      if (this.mobile && !overview) {
+        this.pendingMeshFile = next.tour.mesh.file;
+        this.meshReady = Promise.resolve(null);
+      } else {
+        this.meshReady = this.loadSceneMesh(next.tour.mesh.file);
+      }
+    } else {
+      this.meshReady = Promise.resolve(null);
+    }
+    // The new style's files move to the front of the preload queue (capped on mobile).
+    const stylePrefetch = tourFiles(next.tour, next.baseUrl, here.position, ['preview', 'depth']);
+    this.enqueuePrefetch(this.mobile ? stylePrefetch.slice(0, 8) : stylePrefetch, true);
 
     if (overview) {
       // The old model stays on screen, and keeps working, while the new one builds in the background: no wait.
@@ -2774,13 +3206,21 @@ class TourViewer {
         const texture = p.tex?.[tier];
         if (!texture) continue;
         this.textures.delete(this.tierFile(p, tier));
-        texture.dispose();
-        texture.userData.uploaded = false;
-        texture.userData.disposed = true;
+        this.unbindTexture(texture);
+        disposeTexture(texture);
       }
       p.tex = null;
-      p.dollhouseTexture?.then((texture) => texture?.dispose());
-      p.depth?.texture.dispose();
+      if (p.dollhouseTex) {
+        this.unbindTexture(p.dollhouseTex);
+        disposeTexture(p.dollhouseTex);
+        p.dollhouseTex = null;
+      }
+      p.dollhouseTexture?.then((texture) => {
+        this.unbindTexture(texture);
+        disposeTexture(texture);
+      });
+      this.unbindTexture(p.depth?.texture);
+      disposeTexture(p.depth?.texture);
     }
     this.uploadQueue = this.uploadQueue.filter((texture) => !texture.userData.disposed);
   }
@@ -2796,6 +3236,9 @@ class TourViewer {
   /** Takes the scene mesh out of the scene and returns it. dispose false: the caller frees it later. */
   dropSceneMesh(dispose = true) {
     // A mesh still loading stops: its worker would hold another copy of a big mesh for nothing.
+    clearTimeout(this.meshTimer);
+    this.meshTimer = null;
+    this.pendingMeshFile = null;
     this.meshAbort?.abort();
     const mesh = this.transitionMesh;
     if (!mesh) return null;
@@ -2817,6 +3260,7 @@ class TourViewer {
     this.dollhouseMarkers.clear();
     this.dollhouse = null;
     this.dollhousePromise = null;
+    this.dollhouseUsesPreview = false;
   }
 
   // --- share ---------------------------------------------------------------------------------
@@ -2936,6 +3380,7 @@ class TourViewer {
     }
     $('btn-measure').classList.toggle('active', !!this.measure);
     $('btn-measure').setAttribute('aria-pressed', String(!!this.measure));
+    this.markDirty();
   }
 
   /** Arriving somewhere else starts over: the spots were picked on what the last point could see. */
@@ -2943,6 +3388,7 @@ class TourViewer {
     if (!this.measure) return;
     this.measure.spots = [];
     for (const ring of this.measure.ends) ring.visible = false;
+    this.markDirty();
   }
 
   measureClick() {
@@ -2955,6 +3401,7 @@ class TourViewer {
     ring.position.copy(surface.hit).addScaledVector(surface.normal, 0.01);
     ring.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), surface.normal);
     ring.visible = true;
+    this.markDirty();
   }
 
   /** Each frame: the line between the two spots, or from the first one to the cursor while the second is chosen. */
@@ -3300,15 +3747,38 @@ class TourViewer {
 
   // --- frame ---------------------------------------------------------------------------------
 
-  frame() {
+  frame(force = true) {
+    if (this.contextLost) return;
+    if (!force && document.hidden) return;
     const u = panoMaterial.uniforms;
     const inPano = this.mode === 'pano' || (this.mode === 'plan' && !this.plan3d);
     const now = performance.now();
     const dt = Math.min((now - (this.lastFrame ?? now)) / 1000, 0.1);
     this.lastFrame = now;
 
+    this.pumpUploads(now);
+
+    // Swap in sharper copies once they're on the GPU (the upload queue gets them there while the view is idle).
+    // Flying back from the dollhouse, the pano on screen is the destination's, not the current point's.
+    const panoPoint = this.fly?.panoPoint || this.current;
+    if (panoPoint && !this.transition) {
+      const best = this.bestTexture(panoPoint, { uploadedOnly: true }) || this.bestTexture(panoPoint);
+      if (best && u.uTexA.value !== best) {
+        u.uTexA.value = best;
+        this.dirty = true;
+      }
+    } else if (this.transition) {
+      const next = this.bestTexture(this.transition.to, { allowFull: false, uploadedOnly: true });
+      if (next && u.uTexB.value !== next) {
+        u.uTexB.value = next;
+        this.transitionMaterial.uniforms.uTex1.value = next;
+        this.dirty = true;
+      }
+    }
+
+    let controlsMoved = false;
     if (this.fly) {
-      const t = Math.min((performance.now() - this.fly.start) / this.fly.duration, 1);
+      const t = Math.min((now - this.fly.start) / this.fly.duration, 1);
       this.fly.progress = t;
       const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
       this.camera.position.lerpVectors(this.fly.fromPos, this.fly.toPos, e);
@@ -3323,37 +3793,14 @@ class TourViewer {
         this.fly = null;
         done?.();
       }
+      this.dirty = true;
     } else if (this.isOverview()) {
-      this.controls.update();
-    }
-
-    // Seen from far away (the plan camera sits a few hundred meters up) a fixed near plane would waste the depth
-    // buffer and the floor would flicker against the ground grid beneath it.
-    const lookAt = this.fly ? this.fly.toLook : this.controls.target;
-    const near = this.mode === 'pano' && !this.fly ? 0.05 : THREE.MathUtils.clamp(this.camera.position.distanceTo(lookAt) * 0.02, 0.05, 20);
-    if (Math.abs(near - this.camera.near) > this.camera.near * 0.05) {
-      this.camera.near = near;
-      this.camera.updateProjectionMatrix();
-    }
-
-    this.pumpUploads(performance.now());
-
-    // Swap in sharper copies once they're on the GPU (the upload queue gets them there while the view is idle).
-    // Flying back from the dollhouse, the pano on screen is the destination's, not the current point's.
-    const panoPoint = this.fly?.panoPoint || this.current;
-    if (panoPoint && !this.transition) {
-      const best = this.bestTexture(panoPoint, { uploadedOnly: true }) || this.bestTexture(panoPoint);
-      if (best && u.uTexA.value !== best) u.uTexA.value = best;
-    } else if (this.transition) {
-      const next = this.bestTexture(this.transition.to, { allowFull: false, uploadedOnly: true });
-      if (next && u.uTexB.value !== next) {
-        u.uTexB.value = next;
-        this.transitionMaterial.uniforms.uTex1.value = next;
-      }
+      controlsMoved = !!this.controls.update();
+      if (controlsMoved) this.dirty = true;
     }
 
     if (this.transition) {
-      const t = Math.min((performance.now() - this.transition.start) / this.transition.duration, 1);
+      const t = Math.min((now - this.transition.start) / this.transition.duration, 1);
       // Cubic ease: gentle start and stop, and the crossfade happens while moving fastest.
       const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
       this.camera.position.lerpVectors(this.transition.from.pos, this.transition.to.pos, eased);
@@ -3366,11 +3813,13 @@ class TourViewer {
         this.transitionMaterial.uniforms.uCamPos.value.copy(this.camera.position);
       }
       if (t >= 1) {
-        const { to, onDone } = this.transition;
+        const { to, onDone, useMesh } = this.transition;
         this.transition = null;
+        if (useMesh) clearProjectiveSlots(this.transitionMaterial);
         this.setCurrent(to);
         onDone?.();
       }
+      this.dirty = true;
     }
 
     // Pano mode drives the camera from yaw/pitch; the dollhouse and fly-ins set it directly.
@@ -3385,9 +3834,41 @@ class TourViewer {
         this.viewAnim = null;
         turn.resolve();
       }
+      this.dirty = true;
     } else if (this.guided?.panning && showPano && !this.transition) {
       this.yaw += dt * THREE.MathUtils.degToRad(GUIDED_PAN_DEG_PER_S);
+      this.dirty = true;
+    } else if (this.inertia && showPano && !this.transition && !this.dragging) {
+      this.yaw += this.inertia.vx * dt;
+      this.pitch = THREE.MathUtils.clamp(this.pitch + this.inertia.vy * dt, -1.45, 1.45);
+      const decay = Math.exp(-dt * 7);
+      this.inertia.vx *= decay;
+      this.inertia.vy *= decay;
+      this.lastInteraction = now;
+      if (Math.hypot(this.inertia.vx, this.inertia.vy) < 0.01) this.inertia = null;
+      this.dirty = true;
+    } else if (!showPano || this.transition) {
+      this.inertia = null;
     }
+
+    // Detect external mutations (e.g. scripted tests setting yaw/pitch/zoom directly) so idle skipping never serves stale frames.
+    const stateKey = `${this.mode}|${this.current?.id || ''}|${this.yaw}|${this.pitch}|${this.zoom}|${this.camera.fov}|${this.camera.aspect}|`
+      + `${this.dollhouseFloor}|${this.dollhouse?.uuid || ''}|${u.uTexA.value?.uuid || ''}|${u.uTexB.value?.uuid || ''}|`
+      + `${this.pointerActive ? `${this.pointer.x},${this.pointer.y}` : 'none'}|${this.dragging ? 1 : 0}|${this.measure?.spots.length || 0}`;
+    if (!force && !this.dirty && !controlsMoved && !this.cursorMoving && stateKey === this.lastRenderKey) {
+      this.updateViewHash(now);
+      return;
+    }
+
+    // Seen from far away (the plan camera sits a few hundred meters up) a fixed near plane would waste the depth
+    // buffer and the floor would flicker against the ground grid beneath it.
+    const lookAt = this.fly ? this.fly.toLook : this.controls.target;
+    const near = this.mode === 'pano' && !this.fly ? 0.05 : THREE.MathUtils.clamp(this.camera.position.distanceTo(lookAt) * 0.02, 0.05, 20);
+    if (Math.abs(near - this.camera.near) > this.camera.near * 0.05) {
+      this.camera.near = near;
+      this.camera.updateProjectionMatrix();
+    }
+
     if (showPano) this.camera.rotation.set(this.pitch, this.yaw, 0);
     this.camera.updateMatrixWorld();
     const meshWalk = showPano && !!this.transition?.useMesh;
@@ -3401,38 +3882,50 @@ class TourViewer {
     if (this.dollhouse) this.dollhouse.visible = !showPano;
     this.dollhouseMarkers.visible = this.isOverview() && !this.fly;
 
-    // Hover feedback: grow the circle under the pointer, or show the surface cursor. Measuring, the circles don't
-    // count: a click there places a spot instead of walking.
-    if (this.current && !this.transition && this.mode === 'pano' && this.pointerActive && showPano) {
-      const marker = this.measure ? null : this.hoveredMarker(this.markers);
-      if (marker && marker !== this.hoverPrefetched) {
-        // Hover intent: this is probably the next click, so its walk data jumps the queue.
-        this.hoverPrefetched = marker;
-        this.prefetchForWalk(marker, 5, { full: true });
-      }
-      for (const circle of this.markers.children) {
-        const hot = circle.userData.point === marker;
-        circle.scale.setScalar(circle.userData.baseScale * (hot ? 1.2 : 1));
-        circle.material.uniforms.uOpacity.value = hot ? 1 : circle.userData.baseOpacity;
-      }
-      // Hidden while dragging the view, like Matterport; otherwise it glides to the surface instead of jumping.
-      const surface = marker || this.dragging ? null : this.surfaceHit();
-      if (surface) {
-        const targetPos = surface.hit.clone().addScaledVector(surface.normal, 0.015);
-        const targetRot = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), surface.normal);
-        if (!this.cursor.visible) {
-          this.cursor.position.copy(targetPos);
-          this.cursor.quaternion.copy(targetRot);
+    // Hover feedback: grow the circle under the pointer, or show the surface cursor (skipped for touch pointers).
+    this.cursorMoving = false;
+    if (this.current && !this.transition && this.mode === 'pano' && this.pointerActive && !this.isTouchPointer && showPano) {
+      const hoverKey = `${this.pointer.x},${this.pointer.y},${this.yaw},${this.pitch},${this.zoom},${this.current.id},${this.measure ? 1 : 0},${this.dragging ? 1 : 0}`;
+      if (hoverKey !== this.panoHoverKey) {
+        this.panoHoverKey = hoverKey;
+        const marker = this.measure ? null : this.hoveredMarker(this.markers);
+        this.hoveredPanoMarker = marker;
+        if (marker && marker !== this.hoverPrefetched) {
+          // Hover intent: this is probably the next click, so its walk data jumps the queue.
+          this.hoverPrefetched = marker;
+          this.prefetchForWalk(marker, 5, { full: true });
+        }
+        for (const circle of this.markers.children) {
+          const hot = circle.userData.point === marker;
+          circle.scale.setScalar(circle.userData.baseScale * (hot ? 1.2 : 1));
+          circle.material.uniforms.uOpacity.value = hot ? 1 : circle.userData.baseOpacity;
+        }
+        // Hidden while dragging the view, like Matterport; otherwise it glides to the surface instead of jumping.
+        const surface = marker || this.dragging ? null : this.surfaceHit();
+        if (surface) {
+          this.cursorTargetPos = surface.hit.clone().addScaledVector(surface.normal, 0.015);
+          this.cursorTargetRot = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), surface.normal);
+          if (!this.cursor.visible) {
+            this.cursor.position.copy(this.cursorTargetPos);
+            this.cursor.quaternion.copy(this.cursorTargetRot);
+          }
         } else {
-          this.cursor.position.lerp(targetPos, 1 - Math.exp(-dt * 30));
-          this.cursor.quaternion.slerp(targetRot, 1 - Math.exp(-dt * 18));
+          this.cursorTargetPos = null;
+        }
+        this.cursor.visible = !!surface;
+        // Picking a spot to measure from needs a small ring; the walking cursor can cover a whole doorway up close.
+        this.cursor.scale.setScalar(this.measure ? MEASURE_END_RADIUS / CURSOR_RADIUS : 1);
+        $('stage').classList.toggle('pointing', !!marker);
+      }
+      if (this.cursor.visible && this.cursorTargetPos) {
+        this.cursor.position.lerp(this.cursorTargetPos, 1 - Math.exp(-dt * 30));
+        this.cursor.quaternion.slerp(this.cursorTargetRot, 1 - Math.exp(-dt * 18));
+        if (this.cursor.position.distanceToSquared(this.cursorTargetPos) > 1e-6
+          || this.cursor.quaternion.angleTo(this.cursorTargetRot) > 1e-3) {
+          this.cursorMoving = true;
         }
       }
-      this.cursor.visible = !!surface;
-      // Picking a spot to measure from needs a small ring; the walking cursor can cover a whole doorway up close.
-      this.cursor.scale.setScalar(this.measure ? MEASURE_END_RADIUS / CURSOR_RADIUS : 1);
-      $('stage').classList.toggle('pointing', !!marker);
-    } else if (this.isOverview() && this.pointerActive && !this.fly) {
+    } else if (this.isOverview() && this.pointerActive && !this.isTouchPointer && !this.fly) {
       const marker = this.hoveredMarker(this.dollhouseMarkers);
       for (const circle of this.dollhouseMarkers.children) circle.scale.setScalar(circle.userData.point === marker ? 1.25 : 1);
       // Raycast the model only when the pointer or the camera moved.
@@ -3444,6 +3937,8 @@ class TourViewer {
         this.setHoveredRoom(hits.find((h) => h.object.userData.floor === this.dollhouseFloor)?.object.userData.room ?? null);
       }
       $('stage').classList.toggle('pointing', !!marker || this.hoveredFloor != null);
+    } else if (this.isTouchPointer && this.cursor.visible) {
+      this.cursor.visible = false;
     }
 
     this.updateMeasure();
@@ -3454,6 +3949,8 @@ class TourViewer {
     this.updateCompass();
     this.updateOverlay();
     this.updateViewHash(now);
+    this.lastRenderKey = stateKey;
+    this.dirty = false;
 
     // The minimap's view cone follows the camera.
     if (this.lastYaw !== this.yaw || this.transition) {
@@ -3624,10 +4121,36 @@ function tourFiles(tour, baseUrl, near, kinds) {
  * at half resolution for the CPU (each cell keeps the nearest of its four texels, so occluders never shrink).
  * Runs in a worker (see decodeDepthBlob); kept free of outside references so it can be sent there as source.
  */
-function decodeDepth(rgba, w, h) {
-  const n = w * h;
-  const full = new Float32Array(n);
-  for (let i = 0, j = 0; i < n; i++, j += 4) full[i] = (rgba[j] * 65536 + rgba[j + 1] * 256 + rgba[j + 2]) * 0.001;
+function decodeDepth(rgba, w, h, maxWidth = 0) {
+  let dw = w, dh = h, full;
+  if (maxWidth > 0 && w > maxWidth) {
+    // Downsample depth on mobile using nearest non-zero value per block so occluders never shrink.
+    const step = Math.ceil(w / maxWidth);
+    dw = Math.max(2, Math.floor(w / step));
+    dh = Math.max(2, Math.floor(h / step));
+    full = new Float32Array(dw * dh);
+    for (let y = 0; y < dh; y++) {
+      const y0 = y * step;
+      for (let x = 0; x < dw; x++) {
+        const x0 = x * step;
+        let nearest = 0;
+        for (let dy = 0; dy < step; dy++) {
+          const row = (y0 + dy) * w;
+          for (let dx = 0; dx < step; dx++) {
+            const j = (row + x0 + dx) * 4;
+            const d = (rgba[j] * 65536 + rgba[j + 1] * 256 + rgba[j + 2]) * 0.001;
+            if (d > 0 && (nearest === 0 || d < nearest)) nearest = d;
+          }
+        }
+        full[y * dw + x] = nearest;
+      }
+    }
+  } else {
+    const n = w * h;
+    full = new Float32Array(n);
+    for (let i = 0, j = 0; i < n; i++, j += 4) full[i] = (rgba[j] * 65536 + rgba[j + 1] * 256 + rgba[j + 2]) * 0.001;
+  }
+  const n = dw * dh;
   const bits = new Uint32Array(full.buffer);
   const halves = new Uint16Array(n);
   for (let i = 0; i < n; i++) {
@@ -3635,10 +4158,10 @@ function decodeDepth(rgba, w, h) {
     const exponent = ((x >>> 23) & 0xff) - 112; // rebias 127 -> 15
     halves[i] = exponent <= 0 ? 0 : exponent >= 31 ? 0x7bff : (exponent << 10) | ((x >>> 13) & 0x3ff);
   }
-  const cw = w >> 1, ch = h >> 1;
+  const cw = dw >> 1, ch = dh >> 1;
   const meters = new Float32Array(cw * ch);
   for (let y = 0; y < ch; y++) {
-    const r0 = 2 * y * w, r1 = r0 + w;
+    const r0 = 2 * y * dw, r1 = r0 + dw;
     for (let x = 0; x < cw; x++) {
       const a = full[r0 + 2 * x], b = full[r0 + 2 * x + 1], c = full[r1 + 2 * x], d = full[r1 + 2 * x + 1];
       let nearest = 0;
@@ -3649,7 +4172,7 @@ function decodeDepth(rgba, w, h) {
       meters[y * cw + x] = nearest;
     }
   }
-  return { w, h, halves, cw, ch, meters };
+  return { w: dw, h: dh, halves, cw, ch, meters };
 }
 
 /**
@@ -3783,17 +4306,26 @@ let depthWorker = null;
 const depthJobs = new Map();
 
 /** Decodes a depth map in a worker (OffscreenCanvas), or on the main thread where workers can't. */
-async function decodeDepthBlob(blob) {
+async function decodeDepthBlob(blob, maxWidth = 0) {
   if (depthWorker === null && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
     try {
       const source = `${decodeDepth.toString()}
-        self.onmessage = async ({ data: { id, blob } }) => {
+        let canvas = null, ctx = null;
+        self.onmessage = async ({ data: { id, blob, maxWidth } }) => {
           try {
             const bitmap = await createImageBitmap(blob, ${JSON.stringify(DEPTH_BITMAP_OPTIONS)});
-            const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d', { willReadFrequently: true });
+            if (!canvas) {
+              canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+              ctx = canvas.getContext('2d', { willReadFrequently: true });
+            } else if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+            }
             ctx.drawImage(bitmap, 0, 0);
-            const result = decodeDepth(ctx.getImageData(0, 0, bitmap.width, bitmap.height).data, bitmap.width, bitmap.height);
+            const rgba = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+            const bw = bitmap.width, bh = bitmap.height;
             bitmap.close();
+            const result = decodeDepth(rgba, bw, bh, maxWidth);
             self.postMessage({ id, result }, [result.halves.buffer, result.meters.buffer]);
           } catch (error) {
             self.postMessage({ id, error: String(error) });
@@ -3814,18 +4346,18 @@ async function decodeDepthBlob(blob) {
     const id = depthJobs.size + Math.random();
     return new Promise((resolve, reject) => {
       depthJobs.set(id, { resolve, reject });
-      depthWorker.postMessage({ id, blob });
+      depthWorker.postMessage({ id, blob, maxWidth });
     });
   }
-  const bitmap = await createImageBitmap(blob, DEPTH_BITMAP_OPTIONS);
+  const bitmap = await decodeImageBitmap(blob, DEPTH_BITMAP_OPTIONS);
   const canvas = document.createElement('canvas');
   canvas.width = bitmap.width;
   canvas.height = bitmap.height;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.drawImage(bitmap, 0, 0);
-  const result = decodeDepth(ctx.getImageData(0, 0, bitmap.width, bitmap.height).data, bitmap.width, bitmap.height);
-  bitmap.close();
-  return result;
+  const bw = bitmap.width, bh = bitmap.height;
+  if (typeof ImageBitmap !== 'undefined' && bitmap instanceof ImageBitmap) bitmap.close();
+  return decodeDepth(ctx.getImageData(0, 0, bw, bh).data, bw, bh, maxWidth);
 }
 
 /**
@@ -3840,24 +4372,30 @@ async function decodeSceneMesh(url, { THREE, GLTFLoader, MeshoptDecoder, MeshBVH
   // aborted (net::ERR_ABORTED) even when the mesh arrived intact.
   const response = await fetch(url);
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${url}`);
-  const gltf = await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).parseAsync(await response.arrayBuffer(), new URL('./', url).href);
-  gltf.scene.updateMatrixWorld(true);
-  let node = null;
-  gltf.scene.traverse((child) => { if (child.isMesh && !node) node = child; });
-  if (!node) return null;
-  // Compressed builds store positions as quantized integers with the scale on the node. Everything that uses the mesh
-  // (raycasts, the dollhouse grouping, the projective shader) wants plain world-space floats.
-  const source = node.geometry.getAttribute('position');
-  const positions = new Float32Array(source.count * 3);
-  for (let i = 0; i < source.count; i++) {
-    positions[i * 3] = source.getX(i);
-    positions[i * 3 + 1] = source.getY(i);
-    positions[i * 3 + 2] = source.getZ(i);
+  let positions, indexCopy, matrixWorld;
+  {
+    const gltf = await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).parseAsync(await response.arrayBuffer(), new URL('./', url).href);
+    gltf.scene.updateMatrixWorld(true);
+    let node = null;
+    gltf.scene.traverse((child) => { if (child.isMesh && !node) node = child; });
+    if (!node) return null;
+    // Compressed builds store positions as quantized integers with the scale on the node. Everything that uses the mesh
+    // (raycasts, the dollhouse grouping, the projective shader) wants plain world-space floats.
+    const source = node.geometry.getAttribute('position');
+    positions = new Float32Array(source.count * 3);
+    for (let i = 0; i < source.count; i++) {
+      positions[i * 3] = source.getX(i);
+      positions[i * 3 + 1] = source.getY(i);
+      positions[i * 3 + 2] = source.getZ(i);
+    }
+    indexCopy = node.geometry.index.array.slice();
+    matrixWorld = node.matrixWorld.clone();
+    node.geometry.dispose();
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geometry.setIndex(new THREE.BufferAttribute(node.geometry.index.array.slice(), 1));
-  if (!node.matrixWorld.equals(new THREE.Matrix4())) geometry.applyMatrix4(node.matrixWorld);
+  geometry.setIndex(new THREE.BufferAttribute(indexCopy, 1));
+  if (!matrixWorld.equals(new THREE.Matrix4())) geometry.applyMatrix4(matrixWorld);
   geometry.computeBoundingSphere();
   const { center, radius } = geometry.boundingSphere;
   const { roots, index } = MeshBVH.serialize(new MeshBVH(geometry), { cloneBuffers: false });
@@ -4053,8 +4591,11 @@ function formatLength(meters) {
 }
 
 function toggleFullscreen() {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else document.documentElement.requestFullscreen?.();
+  if (document.fullscreenElement || document.webkitFullscreenElement) {
+    (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+  } else {
+    (document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen)?.call(document.documentElement);
+  }
 }
 
 function showMessage(html) {
@@ -4139,7 +4680,14 @@ async function main() {
     if (startView.h == null && Number.isFinite(Number(start.heading))) startView.h = -Number(start.heading);
   }
 
-  const viewer = new TourViewer(tour, baseUrl, styles);
+  let viewer;
+  try {
+    viewer = new TourViewer(tour, baseUrl, styles);
+  } catch (error) {
+    showMessage('This browser could not start WebGL 2 for the 3D viewer.<br>Try reloading the page or closing other tabs.');
+    console.error(error);
+    return;
+  }
   for (const style of styles?.list || []) {
     if (style.tour) viewer.styleTours.set(style.id, Promise.resolve(style.tour));
   }
