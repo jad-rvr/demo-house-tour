@@ -307,6 +307,15 @@ const PANO_GLSL = /* glsl */`
       return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
     }
 
+    float depthNearestUV(sampler2D depth, vec2 uv) {
+      ivec2 size = textureSize(depth, 0);
+      int x = int(floor(uv.x * float(size.x)));
+      if (x < 0) x += size.x;
+      else if (x >= size.x) x -= size.x;
+      int y = clamp(int(floor(uv.y * float(size.y))), 0, size.y - 1);
+      return texelFetch(depth, ivec2(x, y), 0).r;
+    }
+
     float depthAt(sampler2D depth, vec3 dir, float heading) {
       return depthAtUV(depth, panoUV(dir, heading));
     }
@@ -475,8 +484,7 @@ const PROJECTIVE_VISIBILITY_GLSL = /* glsl */`
       // silhouettes so blends don't stair-step. Fragments on the sky sphere (far away) only take a pano's color
       // where that pano saw nothing nearby in that direction; otherwise near objects get painted into the sky.
       // gap: how far in front of this spot the pano's view was blocked, relative to distance (0 = seen).
-      float tapSeen(sampler2D depth, vec2 uv, float r, inout float gap) {
-        float s = depthAtUV(depth, uv);
+      float evalSeen(float s, float r, inout float gap) {
         if (r > uFar * 2.0) {
           bool open = s <= 0.0 || s > uFar;
           gap = min(gap, open ? 0.0 : 1.0);
@@ -494,15 +502,14 @@ const PROJECTIVE_VISIBILITY_GLSL = /* glsl */`
         vec2 uv = panoUV(dir, heading);
         vec2 texel = 1.0 / vec2(textureSize(depth, 0));
         gap = 1e3;
-        // The color comes from the center direction, so the center must be seen; the ring of taps only softens
-        // the edge on the visible side.
-        float center = tapSeen(depth, uv, r, gap);
+        // Center tap uses edge-aware bilinear depth; the 4 soft-edge ring taps use nearest texels (2.5x fewer fetches).
+        float center = evalSeen(depthAtUV(depth, uv), r, gap);
         // In dollhouse mode (uUseFallbackColor > 0.5) gap is unused, so center == 0 guarantees visibility == 0.
         if (uUseFallbackColor > 0.5 && center <= 0.0) return 0.0;
         float ring = 0.0, ringMin = 1.0;
         for (int k = 0; k < 4; k++) {
           vec2 o = vec2(k == 0 || k == 2 ? -0.7 : 0.7, k < 2 ? -0.7 : 0.7);
-          float t = tapSeen(depth, uv + o * texel, r, gap);
+          float t = evalSeen(depthNearestUV(depth, uv + o * texel), r, gap);
           ring += t;
           ringMin = min(ringMin, t);
         }
@@ -511,6 +518,19 @@ const PROJECTIVE_VISIBILITY_GLSL = /* glsl */`
         return center * mix(0.35, 1.0, ring * 0.25);
       }
 `;
+
+// Depth-only pre-pass material for 1M-triangle scene mesh walks: hardware Early-Z rejects all interior wall overdraw.
+const WALK_DEPTH_MATERIAL = new THREE.ShaderMaterial({
+  glslVersion: THREE.GLSL3,
+  side: THREE.DoubleSide,
+  colorWrite: false,
+  depthWrite: true,
+  vertexShader: PROJECTIVE_VERTEX,
+  fragmentShader: /* glsl */`
+    precision lowp float;
+    out vec4 outColor;
+    void main() { outColor = vec4(0.0); }`,
+});
 
 const PROJECTIVE_DEPTH_FRAGMENT = /* glsl */`
       precision highp float;
@@ -639,8 +659,11 @@ function makeProjectiveMaterial() {
         float wsum = 0.0, softSum = 0.0;
         addSlot(0, uTex0, uDepth0, camDir, acc, wsum, soft, softSum);
         addSlot(1, uTex1, uDepth1, camDir, acc, wsum, soft, softSum);
-        addSlot(2, uTex2, uDepth2, camDir, acc, wsum, soft, softSum);
-        addSlot(3, uTex3, uDepth3, camDir, acc, wsum, soft, softSum);
+        // During walks, slots 2 and 3 are low-weight disocclusion fills: skip them when from/to already see the pixel.
+        if (uUseFallbackColor > 0.5 || wsum <= 0.35) {
+          addSlot(2, uTex2, uDepth2, camDir, acc, wsum, soft, softSum);
+          addSlot(3, uTex3, uDepth3, camDir, acc, wsum, soft, softSum);
+        }
         if (uUseFallbackColor > 0.5) {
           // Dollhouse: what no panorama saw (the outside of the shell, a porch slab, under furniture) isn't drawn,
           // like Matterport's model, rather than showing up as flat grey.
@@ -662,12 +685,13 @@ function makeProjectiveMaterial() {
  * nearest ghosted surface once instead of stacking every wall behind it.
  */
 function makeDepthPassMaterial(source) {
-  if (!source.uniforms) return new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, colorWrite: false, transparent: true });
+  if (!source.uniforms) return new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, colorWrite: false, transparent: true, forceSinglePass: true });
   return new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
     side: THREE.DoubleSide,
     colorWrite: false,
     transparent: true, // drawn with the transparent pass, after the solid floor (whose depth it must not cover)
+    forceSinglePass: true,
     // Depth-only shader skips panorama sampling and exits early on the first visible slot, matching the exact discard rules.
     uniforms: source.uniforms,
     vertexShader: source.vertexShader,
@@ -808,7 +832,19 @@ class TourViewer {
     this.controls.enabled = false;
     this.controls.enableDamping = true;
     this.controls.maxPolarAngle = Math.PI * 0.49;
-    this.controls.addEventListener('change', () => this.markDirty());
+    this.controlsDragging = false;
+    this.controls.addEventListener('start', () => {
+      this.controlsDragging = true;
+      this.lastInteraction = performance.now();
+    });
+    this.controls.addEventListener('end', () => {
+      this.controlsDragging = false;
+      this.lastInteraction = performance.now();
+    });
+    this.controls.addEventListener('change', () => {
+      if (this.controls.enabled) this.lastInteraction = performance.now();
+      this.markDirty();
+    });
 
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
@@ -1121,11 +1157,13 @@ class TourViewer {
   }
 
   pumpUploads(now) {
-    if (!this.uploadQueue.length || this.transition || this.fly || this.dragging || this.inertia || this.contextLost) return;
+    if (!this.uploadQueue.length || this.transition || this.fly || this.dragging || this.controlsDragging || this.inertia || this.contextLost) return;
     const idleFor = now - this.lastInteraction;
     if (idleFor < 120) return;
     this.uploadQueue.sort((a, b) => b.userData.uploadPriority - a.userData.uploadPriority);
-    const index = this.uploadQueue.findIndex((t) => !t.userData.large || idleFor > 350);
+    // Skip heavy 8K/4K uploads while in dollhouse/plan (where they aren't drawn) or before the view has settled.
+    const allowLarge = !this.isOverview() && idleFor > 500;
+    const index = this.uploadQueue.findIndex((t) => !t.userData.large || allowLarge);
     if (index < 0) return;
     const [texture] = this.uploadQueue.splice(index, 1);
     if (!texture.userData.disposed) this.uploadNow(texture);
@@ -1230,6 +1268,11 @@ class TourViewer {
       this.proxyGeometry = geometry;
       this.transitionMesh = new THREE.Group();
       this.transitionMesh.visible = false;
+      // Depth-only pre-pass lets hardware Early-Z skip projective shading on all occluded walls/rooms behind the front wall.
+      const sceneDepthMesh = new THREE.Mesh(geometry, WALK_DEPTH_MATERIAL);
+      sceneDepthMesh.frustumCulled = false;
+      sceneDepthMesh.renderOrder = -2;
+      this.transitionMesh.add(sceneDepthMesh);
       const sceneMesh = new THREE.Mesh(geometry, this.transitionMaterial);
       sceneMesh.frustumCulled = false;
       this.transitionMesh.add(sceneMesh);
@@ -1408,7 +1451,8 @@ class TourViewer {
 
     if (useMesh) {
       const m = this.transitionMaterial;
-      setSlot(m, 0, from, this.bestTexture(from), 1);
+      const fromTex = this.bestTexture(from, { allowFull: false, uploadedOnly: true }) || this.bestTexture(from);
+      setSlot(m, 0, from, fromTex, 1);
       setSlot(m, 1, point, texture, 0);
       for (let i = 0; i < SLOTS - 2; i++) {
         setSlot(m, i + 2, fills[i], fillTextures[i] || null, 0.03);
@@ -1474,7 +1518,7 @@ class TourViewer {
     const reachable = [...new Set([...this.markers.children.map((c) => c.userData.point), ...this.stairChoices.map((o) => o.target)])]
       .sort((a, b) => a.pos.distanceTo(point.pos) - b.pos.distanceTo(point.pos));
     const previewLimit = this.mobile ? 2 : reachable.length;
-    const mediumLimit = this.mobile ? 0 : 6;
+    const mediumLimit = this.mobile ? 0 : 3;
     reachable.slice(0, previewLimit).forEach((n, i) => {
       this.loadDepth(n).then((depth) => depth && this.queueUpload(depth.texture, 2));
       this.requestTier(n, n.preview ? 'preview' : 'image', 2).then(() => {
@@ -1730,12 +1774,16 @@ class TourViewer {
       mesh.add(depthPass);
     }
     // Everything the dollhouse draws goes to the GPU before it is shown, so the fly-in doesn't stall: one texture per
-    // frame in the background (each upload is a few milliseconds), all at once when the visitor is waiting.
+    // frame in the background (waiting for drags/walks to finish first), all at once when the visitor is waiting.
     for (const p of points) {
       for (const texture of [await this.dollhouseTexture(p), p.depth?.texture]) {
         if (!texture || texture.userData.uploaded) continue;
-        this.uploadNow(texture);
         if (this.dollhouseBackground) await this.yieldSlice();
+        if (this.tour !== tour) {
+          disposeTree(group);
+          return null;
+        }
+        this.uploadNow(texture);
       }
     }
     if (this.tour !== tour) {
@@ -1793,7 +1841,9 @@ class TourViewer {
       part.frustumCulled = false;
     }
     const previous = this.renderer.getRenderTarget();
+    this.sliceStart = performance.now();
     for (const part of parts) {
+      if (this.dollhouseBackground && (this.transition || this.fly || this.dragging)) await this.yieldSlice();
       part.visible = true;
       this.renderer.setRenderTarget(this.uploadTarget);
       this.renderer.render(scene, this.camera);
@@ -2165,10 +2215,10 @@ class TourViewer {
     material.stencilFunc = THREE.NotEqualStencilFunc;
     material.stencilZPass = THREE.ReplaceStencilOp;
     this.setMeshOpacity(mesh, ghost ? DOLLHOUSE_GHOST_OPACITY : 1);
-    material.needsUpdate = true;
+    // All toggled fields above are dynamic WebGL state (no shader defines changed), so skipping needsUpdate avoids a
+    // ~200 ms synchronous material re-validation stall when entering the dollhouse or switching floors.
     mesh.renderOrder = ghost ? -2 : 0;
     mesh.userData.depthPass.visible = ghost;
-    mesh.userData.depthPass.material.forceSinglePass = true;
   }
 
   setMeshOpacity(mesh, opacity) {
@@ -2590,7 +2640,7 @@ class TourViewer {
   }
 
   updatePointer(e) {
-    const rect = this.renderer.domElement.getBoundingClientRect();
+    const rect = this.canvasRect || this.renderer.domElement.getBoundingClientRect();
     if (!(rect.width > 0 && rect.height > 0)) return;
     this.pointer.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
     this.isTouchPointer = e.pointerType === 'touch';
@@ -2823,6 +2873,7 @@ class TourViewer {
     if (!(w > 0 && h > 0)) return;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.mobile ? 1.5 : 2));
     this.renderer.setSize(w, h);
+    this.canvasRect = this.renderer.domElement.getBoundingClientRect();
     this.camera.aspect = w / h;
     this.updateFov();
     $('minimap').hidden = this.mode !== 'pano' || !this.hasPlans() || this.plan3d;
@@ -3756,7 +3807,34 @@ class TourViewer {
     const dt = Math.min((now - (this.lastFrame ?? now)) / 1000, 0.1);
     this.lastFrame = now;
 
-    this.pumpUploads(now);
+    let controlsMoved = false;
+    if (this.fly) {
+      const t = Math.min((now - this.fly.start) / this.fly.duration, 1);
+      this.fly.progress = t;
+      const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      this.camera.position.lerpVectors(this.fly.fromPos, this.fly.toPos, e);
+      this.camera.lookAt(new THREE.Vector3().lerpVectors(this.fly.fromLook, this.fly.toLook, e));
+      if (this.fly.toFov !== this.fly.fromFov) {
+        // The lens narrows into the plan and widens back out: the model reads as a drawn plan from above.
+        this.camera.fov = THREE.MathUtils.lerp(this.fly.fromFov, this.fly.toFov, e);
+        this.camera.updateProjectionMatrix();
+      }
+      if (t >= 1) {
+        const done = this.fly.onDone;
+        this.fly = null;
+        this.lastInteraction = now;
+        done?.();
+      }
+      this.dirty = true;
+    } else if (this.isOverview()) {
+      controlsMoved = !!this.controls.update();
+      if (controlsMoved) {
+        this.lastInteraction = now;
+        this.dirty = true;
+      }
+    }
+
+    if (!controlsMoved) this.pumpUploads(now);
 
     // Swap in sharper copies once they're on the GPU (the upload queue gets them there while the view is idle).
     // Flying back from the dollhouse, the pano on screen is the destination's, not the current point's.
@@ -3776,29 +3854,6 @@ class TourViewer {
       }
     }
 
-    let controlsMoved = false;
-    if (this.fly) {
-      const t = Math.min((now - this.fly.start) / this.fly.duration, 1);
-      this.fly.progress = t;
-      const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-      this.camera.position.lerpVectors(this.fly.fromPos, this.fly.toPos, e);
-      this.camera.lookAt(new THREE.Vector3().lerpVectors(this.fly.fromLook, this.fly.toLook, e));
-      if (this.fly.toFov !== this.fly.fromFov) {
-        // The lens narrows into the plan and widens back out: the model reads as a drawn plan from above.
-        this.camera.fov = THREE.MathUtils.lerp(this.fly.fromFov, this.fly.toFov, e);
-        this.camera.updateProjectionMatrix();
-      }
-      if (t >= 1) {
-        const done = this.fly.onDone;
-        this.fly = null;
-        done?.();
-      }
-      this.dirty = true;
-    } else if (this.isOverview()) {
-      controlsMoved = !!this.controls.update();
-      if (controlsMoved) this.dirty = true;
-    }
-
     if (this.transition) {
       const t = Math.min((now - this.transition.start) / this.transition.duration, 1);
       // Cubic ease: gentle start and stop, and the crossfade happens while moving fastest.
@@ -3815,6 +3870,7 @@ class TourViewer {
       if (t >= 1) {
         const { to, onDone, useMesh } = this.transition;
         this.transition = null;
+        this.lastInteraction = now;
         if (useMesh) clearProjectiveSlots(this.transitionMaterial);
         this.setCurrent(to);
         onDone?.();
@@ -3882,50 +3938,57 @@ class TourViewer {
     if (this.dollhouse) this.dollhouse.visible = !showPano;
     this.dollhouseMarkers.visible = this.isOverview() && !this.fly;
 
-    // Hover feedback: grow the circle under the pointer, or show the surface cursor (skipped for touch pointers).
+    // Hover feedback: grow the circle under the pointer, or show the surface cursor (skipped for touch pointers and drags).
     this.cursorMoving = false;
     if (this.current && !this.transition && this.mode === 'pano' && this.pointerActive && !this.isTouchPointer && showPano) {
-      const hoverKey = `${this.pointer.x},${this.pointer.y},${this.yaw},${this.pitch},${this.zoom},${this.current.id},${this.measure ? 1 : 0},${this.dragging ? 1 : 0}`;
-      if (hoverKey !== this.panoHoverKey) {
-        this.panoHoverKey = hoverKey;
-        const marker = this.measure ? null : this.hoveredMarker(this.markers);
-        this.hoveredPanoMarker = marker;
-        if (marker && marker !== this.hoverPrefetched) {
-          // Hover intent: this is probably the next click, so its walk data jumps the queue.
-          this.hoverPrefetched = marker;
-          this.prefetchForWalk(marker, 5, { full: true });
-        }
-        for (const circle of this.markers.children) {
-          const hot = circle.userData.point === marker;
-          circle.scale.setScalar(circle.userData.baseScale * (hot ? 1.2 : 1));
-          circle.material.uniforms.uOpacity.value = hot ? 1 : circle.userData.baseOpacity;
-        }
-        // Hidden while dragging the view, like Matterport; otherwise it glides to the surface instead of jumping.
-        const surface = marker || this.dragging ? null : this.surfaceHit();
-        if (surface) {
-          this.cursorTargetPos = surface.hit.clone().addScaledVector(surface.normal, 0.015);
-          this.cursorTargetRot = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), surface.normal);
-          if (!this.cursor.visible) {
-            this.cursor.position.copy(this.cursorTargetPos);
-            this.cursor.quaternion.copy(this.cursorTargetRot);
-          }
-        } else {
+      if (this.dragging) {
+        if (this.cursor.visible) {
+          this.cursor.visible = false;
           this.cursorTargetPos = null;
         }
-        this.cursor.visible = !!surface;
-        // Picking a spot to measure from needs a small ring; the walking cursor can cover a whole doorway up close.
-        this.cursor.scale.setScalar(this.measure ? MEASURE_END_RADIUS / CURSOR_RADIUS : 1);
-        $('stage').classList.toggle('pointing', !!marker);
-      }
-      if (this.cursor.visible && this.cursorTargetPos) {
-        this.cursor.position.lerp(this.cursorTargetPos, 1 - Math.exp(-dt * 30));
-        this.cursor.quaternion.slerp(this.cursorTargetRot, 1 - Math.exp(-dt * 18));
-        if (this.cursor.position.distanceToSquared(this.cursorTargetPos) > 1e-6
-          || this.cursor.quaternion.angleTo(this.cursorTargetRot) > 1e-3) {
-          this.cursorMoving = true;
+      } else {
+        const hoverKey = `${this.pointer.x},${this.pointer.y},${this.yaw},${this.pitch},${this.zoom},${this.current.id},${this.measure ? 1 : 0}`;
+        if (hoverKey !== this.panoHoverKey) {
+          this.panoHoverKey = hoverKey;
+          const marker = this.measure ? null : this.hoveredMarker(this.markers);
+          this.hoveredPanoMarker = marker;
+          if (marker && marker !== this.hoverPrefetched) {
+            // Hover intent: this is probably the next click, so its walk data jumps the queue.
+            this.hoverPrefetched = marker;
+            this.prefetchForWalk(marker, 5, { full: true });
+          }
+          for (const circle of this.markers.children) {
+            const hot = circle.userData.point === marker;
+            circle.scale.setScalar(circle.userData.baseScale * (hot ? 1.2 : 1));
+            circle.material.uniforms.uOpacity.value = hot ? 1 : circle.userData.baseOpacity;
+          }
+          // Hidden while dragging the view, like Matterport; otherwise it glides to the surface instead of jumping.
+          const surface = marker ? null : this.surfaceHit();
+          if (surface) {
+            this.cursorTargetPos = surface.hit.clone().addScaledVector(surface.normal, 0.015);
+            this.cursorTargetRot = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), surface.normal);
+            if (!this.cursor.visible) {
+              this.cursor.position.copy(this.cursorTargetPos);
+              this.cursor.quaternion.copy(this.cursorTargetRot);
+            }
+          } else {
+            this.cursorTargetPos = null;
+          }
+          this.cursor.visible = !!surface;
+          // Picking a spot to measure from needs a small ring; the walking cursor can cover a whole doorway up close.
+          this.cursor.scale.setScalar(this.measure ? MEASURE_END_RADIUS / CURSOR_RADIUS : 1);
+          $('stage').classList.toggle('pointing', !!marker);
+        }
+        if (this.cursor.visible && this.cursorTargetPos) {
+          this.cursor.position.lerp(this.cursorTargetPos, 1 - Math.exp(-dt * 30));
+          this.cursor.quaternion.slerp(this.cursorTargetRot, 1 - Math.exp(-dt * 18));
+          if (this.cursor.position.distanceToSquared(this.cursorTargetPos) > 1e-6
+            || this.cursor.quaternion.angleTo(this.cursorTargetRot) > 1e-3) {
+            this.cursorMoving = true;
+          }
         }
       }
-    } else if (this.isOverview() && this.pointerActive && !this.isTouchPointer && !this.fly) {
+    } else if (this.isOverview() && this.pointerActive && !this.isTouchPointer && !this.fly && !this.dragging && !this.controlsDragging && !controlsMoved) {
       const marker = this.hoveredMarker(this.dollhouseMarkers);
       for (const circle of this.dollhouseMarkers.children) circle.scale.setScalar(circle.userData.point === marker ? 1.25 : 1);
       // Raycast the model only when the pointer or the camera moved.
